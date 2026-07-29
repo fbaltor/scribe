@@ -12,7 +12,7 @@ Built for a CPU-only Linux laptop (PipeWire), but the design is portable.
 | Stage | Command | State |
 |------|---------|-------|
 | Capture | `scribe capture` | ✅ works |
-| Transcribe | `scribe transcribe` | ✅ works (faster-whisper, multilingual `small`) |
+| Transcribe | `scribe transcribe` | ✅ works (faster-whisper, multilingual `small`; meeting dir or single audio file) |
 | Diarize (optional) | `scribe diarize` | ✅ works (sherpa-onnx, CPU) |
 | Summarize | `scribe summarize` | ✅ works (Claude Code CLI; provider-agnostic) |
 
@@ -81,6 +81,7 @@ mise run transcribe                       # latest recording
 python -m scribe transcribe recordings/<ts>   # a specific meeting
 python -m scribe transcribe --model small.en  # English-only (faster/better for EN)
 python -m scribe transcribe --language pt      # force a language (default: auto)
+python -m scribe transcribe ~/Downloads/voice_note.ogg  # a single audio file
 ```
 
 Uses [faster-whisper](https://github.com/SYSTRAN/faster-whisper) (CTranslate2),
@@ -98,6 +99,19 @@ meeting dir:
 - `mic.json` / `remote.json` — per-track segments + detected language (re-mergeable).
 - `transcript.txt` — merged, labeled, timestamped (`[hh:mm:ss] You: …` / `Them: …`).
 - `transcript.json` — structured mirror for the `summarize` stage.
+
+Pass **a single audio file** instead of a meeting dir to transcribe something
+that didn't come from `capture` — a WhatsApp voice note, a phone memo, any
+format faster-whisper decodes (`.ogg`, `.opus`, `.mp3`, `.m4a`, `.wav`), with no
+conversion step. There is only one track, so every line is labeled `Speaker`.
+Outputs go to a **sibling dir named after the file's stem** (created if
+missing): `~/Downloads/voice_note.ogg` writes `voice_note.json`,
+`transcript.txt` and `transcript.json` into `~/Downloads/voice_note/`, so
+`python -m scribe summarize ~/Downloads/voice_note` then works unchanged (the
+note is titled after the dir). The same flags and env vars apply. `diarize`
+does *not*: it needs the two-track capture layout. A file named
+`transcript.<ext>` is rejected — its per-file JSON would collide with the
+merged `transcript.json`.
 
 Model trade-off (CPU): `base` (fast, rougher) · `small` (default, sweet spot) ·
 `medium` (slower, better). `.en` variants (`small.en`) are English-only and a
