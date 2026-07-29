@@ -1,18 +1,25 @@
-"""Transcription for meetings.
+"""Transcription for meetings and single audio files.
 
-Turns a captured meeting dir (``mic.wav`` + ``remote.wav``) into a single
-chronological, speaker-labeled transcript using faster-whisper (CTranslate2).
+Produces a chronological, speaker-labeled transcript using faster-whisper
+(CTranslate2). Two input modes, one output contract:
 
-The two tracks already separate the speakers, so each is transcribed on its own
-(``mic.wav`` -> "You", ``remote.wav`` -> "Them") and the segments are merged by
-start time -- no diarization engine needed. Writes:
+- Meeting dir (from `scribe capture`): the two tracks already separate the
+  speakers, so each is transcribed on its own (``mic.wav`` -> "You",
+  ``remote.wav`` -> "Them") and the segments are merged by start time -- no
+  diarization engine needed. Outputs land in the dir itself.
+- Single audio file (e.g. a WhatsApp voice note; any format faster-whisper/PyAV
+  decodes): transcribed alone, every segment labeled "Speaker". Outputs land in
+  a sibling dir named after the file's stem (``x/note.ogg`` -> ``x/note/``).
 
-  mic.json / remote.json   per-track segments + detected language (re-mergeable)
-  transcript.txt           merged, labeled, timestamped (consumed by `summarize`)
-  transcript.json          structured mirror of transcript.txt
+Writes (into the meeting dir / the stem dir):
+
+  <stem>.json     per-source segments + detected language (re-mergeable);
+                  mic.json / remote.json in meeting mode
+  transcript.txt  merged, labeled, timestamped (consumed by `summarize`)
+  transcript.json structured mirror of transcript.txt
 
 The model is multilingual by default (``small``); the language is auto-detected
-per track, so a mixed-language call is handled correctly. CPU-only, int8.
+per source, so a mixed-language call is handled correctly. CPU-only, int8.
 """
 from __future__ import annotations
 
@@ -32,6 +39,8 @@ BEAM_SIZE = 5
 
 # meeting-dir filename -> speaker label, in transcription order
 TRACKS = {"mic.wav": "You", "remote.wav": "Them"}
+# label for every segment in single-audio-file mode
+SINGLE_TRACK_LABEL = "Speaker"
 
 TRANSCRIPT_TXT = "transcript.txt"
 TRANSCRIPT_JSON = "transcript.json"
@@ -144,31 +153,18 @@ def _write_json(path: Path, language: str, segments: list[dict]) -> None:
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def transcribe(
-    meeting_dir: str | os.PathLike[str] | None = None,
+def _transcribe_sources(
+    out_dir: Path,
+    sources: list[tuple[Path, str]],
     *,
-    model: str | None = None,
-    language: str | None = None,
+    model: str | None,
+    language: str | None,
 ) -> Path:
-    """Transcribe a meeting dir into a labeled transcript; return its path.
+    """Transcribe labeled ``(audio, label)`` sources into ``out_dir``; return transcript path.
 
-    ``meeting_dir`` defaults to the most recent recording. Each of ``mic.wav`` and
-    ``remote.wav`` is transcribed (both must exist), per-track JSON is written,
-    then the segments are merged into ``transcript.txt`` (+ ``transcript.json``).
+    Shared core of both modes: resolves model/language, writes ``<stem>.json``
+    per source, then merges everything into ``transcript.txt`` (+ ``transcript.json``).
     """
-    mdir = Path(meeting_dir).expanduser() if meeting_dir else _latest_meeting()
-    if not mdir.is_dir():
-        raise TranscribeError(f"Meeting dir not found: {mdir}")
-
-    wavs: dict[str, Path] = {}
-    for fname in TRACKS:
-        wav = mdir / fname
-        if not wav.exists():
-            raise TranscribeError(
-                f"Missing {fname} in {mdir} - is this a `scribe capture` dir?"
-            )
-        wavs[fname] = wav
-
     model_name = _resolve_model(model)
     lang = _resolve_language(language)
     print(f"Loading model {model_name!r} (device={DEVICE}, compute={COMPUTE_TYPE})...",
@@ -176,18 +172,59 @@ def transcribe(
     m = _load_model(model_name)
 
     tracks: list[tuple[str, list[dict]]] = []
-    for fname, label in TRACKS.items():
-        print(f"Transcribing {fname} ({label})...", file=sys.stderr)
-        segs, detected = _transcribe_track(m, wavs[fname], lang)
-        _write_json(mdir / f"{Path(fname).stem}.json", detected, segs)
+    for audio, label in sources:
+        print(f"Transcribing {audio.name} ({label})...", file=sys.stderr)
+        segs, detected = _transcribe_track(m, audio, lang)
+        _write_json(out_dir / f"{audio.stem}.json", detected, segs)
         print(f"  -> {len(segs)} segments, language={detected}", file=sys.stderr)
         tracks.append((label, segs))
 
     merged = _merge(tracks)
-    out = mdir / TRANSCRIPT_TXT
+    out = out_dir / TRANSCRIPT_TXT
     out.write_text(_format_transcript(merged), encoding="utf-8")
-    (mdir / TRANSCRIPT_JSON).write_text(
+    (out_dir / TRANSCRIPT_JSON).write_text(
         json.dumps({"segments": merged}, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     print(f"\nTranscript -> {out}", file=sys.stderr)
     return out
+
+
+def transcribe(
+    target: str | os.PathLike[str] | None = None,
+    *,
+    model: str | None = None,
+    language: str | None = None,
+) -> Path:
+    """Transcribe a meeting dir or a single audio file; return the transcript path.
+
+    ``target`` defaults to the most recent recording dir. A dir must hold both
+    ``mic.wav`` and ``remote.wav`` (labeled "You"/"Them"); outputs land in the
+    dir itself. A file is transcribed alone (every segment labeled "Speaker");
+    outputs land in a sibling dir named after the file's stem, created if
+    missing. Either way, per-source JSON is written, then the segments are
+    merged into ``transcript.txt`` (+ ``transcript.json``).
+    """
+    path = Path(target).expanduser() if target else _latest_meeting()
+    sources: list[tuple[Path, str]]
+    if path.is_file():
+        out_dir = path.parent / path.stem
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise TranscribeError(f"Cannot create output dir {out_dir}: {e}") from e
+        sources = [(path, SINGLE_TRACK_LABEL)]
+    elif path.is_dir():
+        out_dir = path
+        sources = []
+        for fname, label in TRACKS.items():
+            wav = path / fname
+            if not wav.exists():
+                raise TranscribeError(
+                    f"Missing {fname} in {path} - is this a `scribe capture` dir?"
+                )
+            sources.append((wav, label))
+    else:
+        raise TranscribeError(
+            f"Not found: {path} - expected a meeting dir or an audio file"
+        )
+    return _transcribe_sources(out_dir, sources, model=model, language=language)

@@ -1,7 +1,8 @@
 """scribe CLI.
 
   scribe capture [out_dir]   record meeting audio (works today)
-  scribe transcribe [dir]    faster-whisper transcription (per-track + merged)
+  scribe transcribe [target] faster-whisper transcription of a meeting dir
+                             (per-track + merged) or a single audio file
   scribe diarize    [dir]    split 'Them' into 'Them 1..N' speakers (sherpa-onnx, CPU)
   scribe summarize  [dir]    LLM summary of the transcript (default: Claude Code CLI)
 """
@@ -25,7 +26,7 @@ def cmd_capture(args: argparse.Namespace) -> None:
 
 def cmd_transcribe(args: argparse.Namespace) -> None:
     try:
-        out = transcribe_mod.transcribe(args.dir, model=args.model, language=args.language)
+        out = transcribe_mod.transcribe(args.target, model=args.model, language=args.language)
         print(out)
     except transcribe_mod.TranscribeError as e:
         sys.exit(str(e))
@@ -63,9 +64,10 @@ def main() -> None:
     c.set_defaults(func=cmd_capture)
 
     t = sub.add_parser("transcribe",
-                       help="transcribe a meeting (faster-whisper, per-track + merged)")
-    t.add_argument("dir", nargs="?", default=None,
-                   help="meeting dir with mic.wav/remote.wav (default: latest recording)")
+                       help="transcribe a meeting dir or a single audio file (faster-whisper)")
+    t.add_argument("target", nargs="?", default=None,
+                   help="audio file e.g. a voice note, or meeting dir with "
+                        "mic.wav/remote.wav (default: latest recording)")
     t.add_argument("--model", default=None,
                    help="whisper model (default: small; env SCRIBE_WHISPER_MODEL)")
     t.add_argument("--language", default=None,
