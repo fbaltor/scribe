@@ -29,6 +29,7 @@ import json
 import sys
 import tarfile
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -123,6 +124,18 @@ def _scalars(obj):
             yield from _scalars(v)
     else:
         yield obj
+
+
+def _turn_lists(obj):
+    """All lists in a nested JSON structure whose items are turn-shaped dicts."""
+    if isinstance(obj, list):
+        if obj and all(isinstance(i, dict) and "start" in i and "end" in i for i in obj):
+            yield obj
+        for v in obj:
+            yield from _turn_lists(v)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from _turn_lists(v)
 
 
 # --- module surface ----------------------------------------------------------
@@ -225,6 +238,25 @@ class SegmentPreservationTests(unittest.TestCase):
             labels = _labels_by_text(mdir)
         self.assertEqual(labels["The migration plan covers all three services."], "Them 1")
         self.assertEqual(labels["Right."], "Them 2")  # nearest = cluster 0, the minor speaker
+
+    def test_orphan_segment_nearest_to_a_following_turn_gets_that_speaker(self):
+        # The orphan sits BETWEEN turns, strictly closer to the FOLLOWING one
+        # (gap 1 s forward vs 8 s back) -- a "previous speaker continues"
+        # heuristic would mislabel it.
+        turns = [_turn(0.0, 20.0, 0), _turn(30.0, 60.0, 1)]
+        remote = [
+            {"start": 1.0, "end": 19.0, "text": "Early block from the first speaker."},
+            {"start": 28.0, "end": 29.0, "text": "Quick interjection."},
+            {"start": 31.0, "end": 59.0, "text": "Late block from the second speaker."},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = _meeting(tmp, remote_segs=remote)
+            _run(mdir, turns=turns)
+            labels = _labels_by_text(mdir)
+        # cluster 1 speaks most (30 s turn / 28 s owned) -> Them 1, and its turn
+        # is the nearest labeled speech to the orphan
+        self.assertEqual(labels["Quick interjection."], "Them 1")
+        self.assertEqual(labels["Early block from the first speaker."], "Them 2")
 
 
 # --- single-speaker fallback ----------------------------------------------------
@@ -373,9 +405,14 @@ class MarkerTests(unittest.TestCase):
         self.assertTrue(
             any(v == 2 or v == "2" for v in leaves if not isinstance(v, bool)),
             f"speaker count 2 not echoed in marker: {marker}")
+        # model identifiers: one string leaf must reference each model
+        strings = [v.lower() for v in leaves if isinstance(v, str)]
         self.assertTrue(
-            any(isinstance(v, str) and len(v.strip()) > 2 for v in leaves),
-            f"no model identifier string in marker: {marker}")
+            any("segmentation" in s for s in strings),
+            f"no segmentation model identifier in marker: {marker}")
+        self.assertTrue(
+            any("campplus" in s for s in strings),
+            f"no embedding model identifier in marker: {marker}")
 
 
 # --- diarization.json --------------------------------------------------------------
@@ -392,10 +429,18 @@ class DiarizationJsonTests(unittest.TestCase):
             path = mdir / "diarization.json"
             self.assertTrue(path.exists(), "diarization.json not written")
             blob = path.read_text(encoding="utf-8")
-            json.loads(blob)  # must be valid JSON
+            data = json.loads(blob)  # must be valid JSON
         self.assertIn("123.25", blob)  # raw engine turns
         self.assertIn("0.55", blob)    # parameters used
         self.assertIn("Them 1", blob)  # cluster-to-label mapping
+        # post-filter turns: some turn-shaped list must equal exactly the
+        # SURVIVING turn set, i.e. exclude the folded 123.25 turn (schema-
+        # agnostic: matched on (start, end) pairs, wherever the list lives)
+        surviving = {(0.0, 30.0), (40.0, 60.0)}
+        self.assertTrue(
+            any({(t["start"], t["end"]) for t in lst} == surviving
+                for lst in _turn_lists(data)),
+            f"no post-filter turn list matching {surviving} in diarization.json: {blob}")
 
 
 # --- determinism and input purity ----------------------------------------------------
@@ -631,6 +676,97 @@ class EnsureModelsTests(unittest.TestCase):
                              "failed extraction left a file at the final model path")
 
 
+# --- engine wiring through the real seam ----------------------------------------------
+
+# The real _diarize_wav runs against a permissive fake sherpa_onnx: any
+# config/construction/call chain succeeds (MagicMock), while the observables the
+# stage checks are pinned on EVERY node -- sample_rate is a real 16000 (matching
+# what fake soundfile.read reports for the WAV) and iterating any node (or any
+# list-returning result method) yields the canned two-speaker turns. This stays
+# agnostic about the exact sherpa_onnx API path the implementation takes.
+
+_ENGINE_TURNS = [
+    types.SimpleNamespace(start=0.0, end=19.5, speaker=0),
+    types.SimpleNamespace(start=20.0, end=60.0, speaker=1),
+]
+
+
+class _EngineNode(mock.MagicMock):
+    """Permissive sherpa_onnx stand-in; every node exposes the pinned observables."""
+
+    def _get_child_mock(self, /, **kw):
+        child = super()._get_child_mock(**kw)
+        name = kw.get("_new_name") or ""
+        if isinstance(child, _EngineNode) and not name.startswith("_"):
+            child._configure_node()
+        return child
+
+    def _configure_node(self):
+        self.sample_rate = 16000
+        self.__iter__.return_value = list(_ENGINE_TURNS)
+
+
+class _FailingEngineNode(_EngineNode):
+    """Like _EngineNode, but processing fails: process() calls and result
+    iteration raise a raw RuntimeError, which diarize() must translate."""
+
+    def _get_child_mock(self, /, **kw):
+        child = super()._get_child_mock(**kw)
+        if isinstance(child, _EngineNode) and kw.get("_new_name") == "process":
+            child.side_effect = RuntimeError("boom")
+        return child
+
+    def _configure_node(self):
+        self.sample_rate = 16000
+        self.__iter__.side_effect = RuntimeError("boom")
+
+
+@contextlib.contextmanager
+def _real_engine_env(tmp, node_cls):
+    """diarize() runs its REAL seam and model fetch: fake sherpa_onnx/soundfile
+    modules in sys.modules, URL constants on file:// fixtures, models in tmp."""
+    seg_url, emb_url = _model_fixtures(tmp)
+    models = tmp / "models"
+    engine = node_cls(name="sherpa_onnx")
+    engine._configure_node()
+    audio = mock.MagicMock(name="audio_samples")
+    soundfile = mock.MagicMock(name="soundfile")
+    soundfile.read.return_value = (audio, 16000)
+    with mock.patch.dict(sys.modules, {"sherpa_onnx": engine, "soundfile": soundfile}), \
+         mock.patch.object(dz, "SEGMENTATION_URL", seg_url), \
+         mock.patch.object(dz, "EMBEDDING_URL", emb_url), \
+         mock.patch.dict("os.environ", {"SCRIBE_MODELS_DIR": str(models)}), \
+         contextlib.redirect_stderr(io.StringIO()):
+        yield models
+
+
+class EngineWiringTests(unittest.TestCase):
+    """diarize() itself must invoke model acquisition and the engine seam."""
+
+    def test_diarize_with_real_seam_fetches_models_and_writes_transcript(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            mdir = _meeting(tmp)
+            with _real_engine_env(tmp, _EngineNode) as models:
+                out = dz.diarize(mdir)
+            self.assertEqual((models / SEG_FINAL).read_bytes(), SEG_PAYLOAD)
+            self.assertEqual((models / EMB_FINAL).read_bytes(), EMB_PAYLOAD)
+            self.assertEqual(out, mdir / "transcript.txt")
+            self.assertTrue(out.read_text(encoding="utf-8").strip(),
+                            "transcript.txt missing or empty")
+            self.assertTrue((mdir / "transcript.json").exists())
+
+    def test_engine_exception_inside_processing_surfaces_as_diarize_error(self):
+        # DiarizeError subclasses RuntimeError, so a raw RuntimeError("boom")
+        # escaping untranslated would NOT satisfy this assertion.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            mdir = _meeting(tmp)
+            with _real_engine_env(tmp, _FailingEngineNode), \
+                 self.assertRaises(dz.DiarizeError):
+                dz.diarize(mdir)
+
+
 # --- status output -------------------------------------------------------------------
 
 
@@ -646,6 +782,9 @@ class StatusOutputTests(unittest.TestCase):
                  contextlib.redirect_stderr(err), contextlib.redirect_stdout(out_stream):
                 dz.diarize(mdir)
         self.assertTrue(err.getvalue().strip(), "expected progress/status on stderr")
+        # shared stage style: a closing "<Artifact> -> <path>" line on stderr
+        # (transcribe and summarize both do this)
+        self.assertIn(f"-> {mdir / 'transcript.txt'}", err.getvalue())
         self.assertEqual(out_stream.getvalue(), "")
 
 
