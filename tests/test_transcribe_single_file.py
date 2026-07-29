@@ -45,7 +45,7 @@ class _FakeModel:
         return iter(segments), types.SimpleNamespace(language=lang)
 
 
-def _run_single(tmp, name="tiago_task_1.ogg", segs=None, lang="en", env=None, **kwargs):
+def _run_single(tmp, name="voice_note.ogg", segs=None, lang="en", env=None, **kwargs):
     """Touch a fake audio file in ``tmp`` and transcribe it with the engine mocked.
 
     Returns ``(returned_path, expected_output_dir, fake_model)``. The env is
@@ -86,14 +86,14 @@ def _loaded_model_name(loader):
 class SingleFileOutputsTests(unittest.TestCase):
     def test_writes_exact_artifact_set_into_sibling_stem_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
-            _, outdir, _ = _run_single(tmp, name="tiago_task_1.ogg")
-            self.assertEqual(outdir, Path(tmp) / "tiago_task_1")
+            _, outdir, _ = _run_single(tmp, name="voice_note.ogg")
+            self.assertEqual(outdir, Path(tmp) / "voice_note")
             self.assertTrue(outdir.is_dir())
             # literal filenames on purpose: the artifact names are a cross-stage
             # pipeline contract with summarize -- a constant rename must fail here
             self.assertEqual(
                 sorted(p.name for p in outdir.iterdir()),
-                sorted(["tiago_task_1.json", "transcript.txt", "transcript.json"]),
+                sorted(["voice_note.json", "transcript.txt", "transcript.json"]),
             )
 
     def test_stem_json_carries_detected_language_and_stripped_segments(self):
@@ -102,7 +102,7 @@ class SingleFileOutputsTests(unittest.TestCase):
                 tmp, segs=[_seg(0.0, 2.0, "  ola pessoal  ")], lang="pt"
             )
             payload = json.loads(
-                (outdir / "tiago_task_1.json").read_text(encoding="utf-8")
+                (outdir / "voice_note.json").read_text(encoding="utf-8")
             )
             # same schema as mic.json: detected language + start/end/stripped text
             self.assertEqual(payload, {
@@ -156,7 +156,7 @@ class SingleFileOutputsTests(unittest.TestCase):
             self.assertIn("second pass", text)
             self.assertNotIn("first pass", text)
             payload = json.loads(
-                (outdir / "tiago_task_1.json").read_text(encoding="utf-8")
+                (outdir / "voice_note.json").read_text(encoding="utf-8")
             )
             self.assertEqual(payload["language"], "pt")
 
