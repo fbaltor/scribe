@@ -4,7 +4,9 @@ Runs the *actual* faster-whisper pipeline on a tiny committed clip (~12s, two
 speakers, Portuguese) sliced from a real meeting -- so it exercises model load,
 per-track inference, language auto-detection, and the timestamp merge for real.
 Both input modes are covered: the captured meeting dir, and one lone audio file
-(the voice-note path), which reuses the same clip under a non-meeting filename.
+(the voice-note path). The latter re-encodes the same clip to **Ogg/Opus** at
+run time -- WhatsApp's container -- so the compressed-codec decode the feature
+exists for is actually exercised, without committing another audio file.
 
 It's slow and needs the faster-whisper dependency + a one-time model download,
 so it is OPT-IN. The default suite (`python -m unittest` / `mise run test`)
@@ -32,6 +34,40 @@ _HAS_FASTER_WHISPER = importlib.util.find_spec("faster_whisper") is not None
 _E2E_ENABLED = os.environ.get("SCRIBE_E2E") == "1"
 _LINE = re.compile(r"^\[\d{2}:\d{2}:\d{2}\] (You|Them): .+")
 _SPEAKER_LINE = re.compile(r"^\[\d{2}:\d{2}:\d{2}\] Speaker: .+")
+
+
+def _encode_ogg_opus(src_wav: Path, dst: Path) -> None:
+    """Re-encode ``src_wav`` into Ogg/Opus at 48 kHz mono (raises if unavailable).
+
+    ``av`` ships with faster-whisper (it is what decodes audio inside it), so
+    this needs no extra dependency -- but it is imported lazily, here, to keep
+    the default stdlib-only suite importable with zero third-party packages.
+    Opus only accepts 48 kHz and fixed frame sizes, hence the resampler + FIFO.
+    """
+    import av
+    import av.audio.fifo
+
+    resampler = av.AudioResampler(format="s16", layout="mono", rate=48000)
+    fifo = av.audio.fifo.AudioFifo()
+    with av.open(str(src_wav)) as src, av.open(str(dst), "w", format="ogg") as out:
+        stream = out.add_stream("libopus", rate=48000)
+        stream.layout = "mono"
+        size = stream.frame_size or 960
+        for frame in src.decode(audio=0):
+            for res in resampler.resample(frame):
+                res.pts = None
+                fifo.write(res)
+                chunk = fifo.read(size)
+                while chunk is not None:
+                    for packet in stream.encode(chunk):
+                        out.mux(packet)
+                    chunk = fifo.read(size)
+        tail = fifo.read()
+        if tail is not None:
+            for packet in stream.encode(tail):
+                out.mux(packet)
+        for packet in stream.encode(None):  # flush
+            out.mux(packet)
 
 
 @unittest.skipUnless(_E2E_ENABLED, "set SCRIBE_E2E=1 to run the real-audio e2e")
@@ -76,12 +112,16 @@ class TranscribeE2ETests(unittest.TestCase):
 @unittest.skipUnless(_HAS_FASTER_WHISPER, "faster-whisper is not installed")
 class TranscribeSingleFileE2ETests(unittest.TestCase):
     def setUp(self):
-        # The same clip under a non-meeting filename: proves the mode keys off
-        # the path being a file, not off any track naming. Copied to a tmp dir
-        # because transcribe() writes a sibling dir next to the audio.
+        # A compressed Ogg/Opus file under a non-meeting name: covers both the
+        # WhatsApp-style codec and the fact that the mode keys off the path
+        # being a file, not off track naming. Built in a tmp dir because
+        # transcribe() writes its output dir as a sibling of the audio.
         self._tmp = tempfile.TemporaryDirectory()
-        self.audio = Path(self._tmp.name) / "voice_note.wav"
-        shutil.copy(FIXTURE / "mic.wav", self.audio)
+        self.audio = Path(self._tmp.name) / "voice_note.opus"
+        try:
+            _encode_ogg_opus(FIXTURE / "mic.wav", self.audio)
+        except Exception as e:  # noqa: BLE001 - no libopus build is a skip, not a failure
+            self.skipTest(f"cannot encode Ogg/Opus with the installed av: {e}")
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -92,6 +132,7 @@ class TranscribeSingleFileE2ETests(unittest.TestCase):
         self.assertEqual(out, outdir / tr.TRANSCRIPT_TXT)
 
         # per-file JSON: parses, has a detected language and at least one segment
+        # (>=1 segment also proves the Opus stream really decoded)
         data = json.loads((outdir / "voice_note.json").read_text(encoding="utf-8"))
         self.assertTrue(data["language"], "voice_note.json has no detected language")
         self.assertGreater(len(data["segments"]), 0, "voice_note.json has no segments")
