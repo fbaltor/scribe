@@ -108,8 +108,8 @@ Outputs go to a **sibling dir named after the file's stem** (created if
 missing): `~/Downloads/voice_note.ogg` writes `voice_note.json`,
 `transcript.txt` and `transcript.json` into `~/Downloads/voice_note/`, so
 `python -m scribe summarize ~/Downloads/voice_note` then works unchanged (the
-note is titled after the dir). The same flags and env vars apply. `diarize`
-does *not*: it needs the two-track capture layout. A file named
+note is titled after the dir). The same flags and env vars apply; `diarize`
+does not, because it needs the two-track capture layout. A file named
 `transcript.<ext>` is rejected — its per-file JSON would collide with the
 merged `transcript.json`.
 
