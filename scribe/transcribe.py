@@ -207,6 +207,12 @@ def transcribe(
     path = Path(target).expanduser() if target else _latest_meeting()
     sources: list[tuple[Path, str]]
     if path.is_file():
+        if f"{path.stem}.json" == TRANSCRIPT_JSON:
+            raise TranscribeError(
+                f"Cannot transcribe {path.name}: its per-file {path.stem}.json "
+                f"would collide with the merged {TRANSCRIPT_JSON} artifact - "
+                "rename the file first"
+            )
         out_dir = path.parent / path.stem
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
