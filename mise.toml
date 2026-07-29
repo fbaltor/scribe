@@ -50,7 +50,7 @@ run = "python -m scribe summarize"
 # `dev` populates the venv with the editable package (pulls faster-whisper) +
 # pytest; `test` runs on the stdlib (mocks faster-whisper) and needs nothing.
 [tasks.dev]
-description = "Install deps into the venv (editable scribe + faster-whisper + pytest) via uv"
+description = "Install deps into the venv (editable scribe + faster-whisper + sherpa-onnx/soundfile + pytest) via uv"
 run = "uv pip install -e '.[dev]'"
 
 [tasks.test]

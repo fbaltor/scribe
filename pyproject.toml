@@ -4,10 +4,12 @@ version = "0.1.0"
 description = "Local, bot-free meeting note-taker (capture -> transcribe -> summarize). CPU-only, privacy-first."
 # 3.9 is a real floor: modern type hints stay safe via `from __future__ import
 # annotations` (the mise pin of 3.13 is just the dev runtime).
-# capture is stdlib-only; transcribe needs faster-whisper (the lone runtime dep,
-# CTranslate2 under the hood). Installed into .venv via `mise run dev` (uv).
+# capture is stdlib-only; transcribe needs faster-whisper (CTranslate2 under the
+# hood); diarize needs sherpa-onnx (bundles onnxruntime statically) + soundfile
+# (bundles libsndfile); numpy arrives transitively and is never imported
+# directly. Installed into .venv via `mise run dev` (uv).
 requires-python = ">=3.9"
-dependencies = ["faster-whisper>=1.0"]
+dependencies = ["faster-whisper>=1.0", "sherpa-onnx>=1.13.4", "soundfile>=0.12"]
 
 # Lint (ruff) + type-check (pyright) come from mise [tools], not pip.
 # pytest is optional: the suite also runs on the stdlib via `python -m unittest`.
