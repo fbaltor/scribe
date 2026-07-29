@@ -138,8 +138,8 @@ run `diarize` again.
 Models (pyannote **segmentation-3.0** ONNX, 6 MB, MIT + 3D-Speaker **CAM++**
 zh-en, 28 MB, Apache-2.0) download once to `models/` (gitignored) from ungated
 GitHub releases — no HuggingFace account, no torch. Speed on this CPU:
-RTF ≈ 0.13–0.16 in benchmarks, so a 60-min meeting takes roughly 8–15 min in
-practice. Accuracy expectation (honest): solid for 2–3 distinct remote
+RTF ≈ 0.13–0.16 in benchmarks (8–10 min per hour of audio); allow up to
+~15 min when the CPU is busy. Accuracy expectation (honest): solid for 2–3 distinct remote
 voices; short interjections and rapid exchanges occasionally get the wrong
 label; quality degrades with 4+ remote speakers or very similar voices.
 Background and benchmarks:
