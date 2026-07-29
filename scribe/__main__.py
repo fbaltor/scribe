@@ -80,7 +80,8 @@ def main() -> None:
     d.add_argument("--speakers", type=int, default=None,
                    help="known number of remote speakers (default: auto-detect)")
     d.add_argument("--threshold", type=float, default=None,
-                   help="clustering threshold, larger = fewer speakers "
+                   help="clustering threshold (auto mode only; ignored with "
+                        "--speakers): larger = fewer speakers "
                         "(default: 0.65; env SCRIBE_DIARIZE_THRESHOLD)")
     d.set_defaults(func=cmd_diarize)
 

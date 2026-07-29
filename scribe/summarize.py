@@ -36,7 +36,9 @@ TIMEOUT = 300                       # seconds to wait for the provider
 DEFAULT_PROMPT = (
     "You are summarizing a meeting transcript. Lines are labeled by speaker -- "
     '"You" is the person who recorded the meeting, "Them" is everyone else -- '
-    "and timestamped [hh:mm:ss].\n\n"
+    "and timestamped [hh:mm:ss]. If the meeting was diarized, remote speakers "
+    'appear as "Them 1", "Them 2", ... -- anonymous labels ordered by speaking '
+    "time that may occasionally be wrong on short utterances.\n\n"
     "Write a concise summary as a few tight Markdown paragraphs: what was "
     "discussed, any decisions reached, and any action items or follow-ups (note "
     "who owns each when it's clear). Use prose, not headers or bullet lists, "

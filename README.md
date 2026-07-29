@@ -13,6 +13,7 @@ Built for a CPU-only Linux laptop (PipeWire), but the design is portable.
 |------|---------|-------|
 | Capture | `scribe capture` | ✅ works |
 | Transcribe | `scribe transcribe` | ✅ works (faster-whisper, multilingual `small`) |
+| Diarize (optional) | `scribe diarize` | ✅ works (sherpa-onnx, CPU) |
 | Summarize | `scribe summarize` | ✅ works (Claude Code CLI; provider-agnostic) |
 
 ## Setup (mise)
@@ -35,6 +36,7 @@ Then use the tasks:
 mise run dev            # install deps into .venv (needed for transcribe)
 mise run capture        # record (Ctrl-C to stop)
 mise run transcribe     # transcribe the latest recording
+mise run diarize        # optional: split 'Them' into 'Them 1..N'
 mise run summarize      # summarize the latest transcript -> summary.md
 ```
 
@@ -89,7 +91,9 @@ once to `models/` (gitignored); override with `SCRIBE_WHISPER_MODEL` /
 
 Because `capture` already produces **two tracks**, speakers are separated for
 free — each track is transcribed on its own and the segments are merged by
-timestamp. No diarization model needed. Writes into the meeting dir:
+timestamp. No diarization needed for the You/Them split; the optional
+`diarize` stage below further splits *Them* by speaker. Writes into the
+meeting dir:
 
 - `mic.json` / `remote.json` — per-track segments + detected language (re-mergeable).
 - `transcript.txt` — merged, labeled, timestamped (`[hh:mm:ss] You: …` / `Them: …`).
@@ -98,6 +102,48 @@ timestamp. No diarization model needed. Writes into the meeting dir:
 Model trade-off (CPU): `base` (fast, rougher) · `small` (default, sweet spot) ·
 `medium` (slower, better). `.en` variants (`small.en`) are English-only and a
 bit faster/sharper on English.
+
+## Diarize (optional)
+
+```bash
+mise run diarize                                   # latest recording
+python -m scribe diarize recordings/<ts>           # a specific meeting
+python -m scribe diarize --speakers 3              # known headcount (best accuracy lever)
+python -m scribe diarize --threshold 0.7           # fewer speakers (env SCRIBE_DIARIZE_THRESHOLD)
+```
+
+Splits the remote side's single *Them* into `Them 1`, `Them 2`, … — anonymous
+labels numbered by speaking time (most talkative = `Them 1`). Diarizes
+`remote.wav` with [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx),
+relabels the remote segments, rewrites `transcript.txt` / `transcript.json`
+(the latter gains a top-level `diarized` marker), and writes
+`diarization.json` (parameters, raw speaker turns, label map) for inspection.
+If only one remote speaker is found, the output stays plain `Them` —
+byte-identical to what `transcribe` wrote.
+
+`--threshold` applies in **auto mode only**: with no `--speakers`, larger
+values merge more aggressively into fewer speakers. Passing `--speakers N`
+fixes the cluster count, so the threshold is ignored. Auto mode also folds
+speakers with under ~15 s of total speech into their nearest neighbor instead
+of giving them a label; a forced `--speakers N` bypasses that filter too.
+
+Re-running is cheap: only the audio is re-diarized (no re-transcription), so
+tuning `--threshold` / `--speakers` costs minutes, not the hour a long
+re-transcribe would. Re-running `transcribe` reverts the labels to plain
+`Them` — just run `diarize` again. If you already ran `summarize`, re-run it
+after `diarize` so the summary sees the split labels. `diarization.json`
+describes the *last* diarize run; after a re-transcribe it is stale until you
+run `diarize` again.
+
+Models (pyannote **segmentation-3.0** ONNX, 6 MB, MIT + 3D-Speaker **CAM++**
+zh-en, 28 MB, Apache-2.0) download once to `models/` (gitignored) from ungated
+GitHub releases — no HuggingFace account, no torch. Speed on this CPU:
+RTF ≈ 0.13–0.16 in benchmarks, so a 60-min meeting takes roughly 8–15 min in
+practice. Accuracy expectation (honest): solid for 2–3 distinct remote
+voices; short interjections and rapid exchanges occasionally get the wrong
+label; quality degrades with 4+ remote speakers or very similar voices.
+Background and benchmarks:
+[docs/research/2026-07-28-speaker-diarization-cpu-options.md](docs/research/2026-07-28-speaker-diarization-cpu-options.md).
 
 ## Summarize
 
@@ -144,6 +190,7 @@ Hybrid path (local transcript → cloud summary) is the pragmatic default.
 
 - Linux + PipeWire (`pw-record`, `pw-dump` — ship with PipeWire).
 - [mise](https://mise.jdx.dev) for tasks + env (uses system Python 3.13).
-- `faster-whisper` for transcribe (installed via `mise run dev`).
+- `faster-whisper` for transcribe, `sherpa-onnx` + `soundfile` for diarize
+  (installed via `mise run dev`).
 - The `claude` CLI ([Claude Code](https://www.claude.com/product/claude-code)) for the
   default summarize backend; optionally Ollama / an API key for other backends later.
