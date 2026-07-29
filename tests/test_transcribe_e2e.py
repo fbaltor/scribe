@@ -1,8 +1,10 @@
-"""Real-audio end-to-end test for scribe.transcribe.
+"""Real-audio end-to-end tests for scribe.transcribe.
 
 Runs the *actual* faster-whisper pipeline on a tiny committed clip (~12s, two
 speakers, Portuguese) sliced from a real meeting -- so it exercises model load,
 per-track inference, language auto-detection, and the timestamp merge for real.
+Both input modes are covered: the captured meeting dir, and one lone audio file
+(the voice-note path), which reuses the same clip under a non-meeting filename.
 
 It's slow and needs the faster-whisper dependency + a one-time model download,
 so it is OPT-IN. The default suite (`python -m unittest` / `mise run test`)
@@ -29,6 +31,7 @@ FIXTURE = Path(__file__).parent / "fixtures" / "meeting"
 _HAS_FASTER_WHISPER = importlib.util.find_spec("faster_whisper") is not None
 _E2E_ENABLED = os.environ.get("SCRIBE_E2E") == "1"
 _LINE = re.compile(r"^\[\d{2}:\d{2}:\d{2}\] (You|Them): .+")
+_SPEAKER_LINE = re.compile(r"^\[\d{2}:\d{2}:\d{2}\] Speaker: .+")
 
 
 @unittest.skipUnless(_E2E_ENABLED, "set SCRIBE_E2E=1 to run the real-audio e2e")
@@ -67,6 +70,45 @@ class TranscribeE2ETests(unittest.TestCase):
         self.assertTrue(lines)
         for line in lines:
             self.assertRegex(line, _LINE)
+
+
+@unittest.skipUnless(_E2E_ENABLED, "set SCRIBE_E2E=1 to run the real-audio e2e")
+@unittest.skipUnless(_HAS_FASTER_WHISPER, "faster-whisper is not installed")
+class TranscribeSingleFileE2ETests(unittest.TestCase):
+    def setUp(self):
+        # The same clip under a non-meeting filename: proves the mode keys off
+        # the path being a file, not off any track naming. Copied to a tmp dir
+        # because transcribe() writes a sibling dir next to the audio.
+        self._tmp = tempfile.TemporaryDirectory()
+        self.audio = Path(self._tmp.name) / "voice_note.wav"
+        shutil.copy(FIXTURE / "mic.wav", self.audio)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def test_real_audio_single_file_produces_speaker_labeled_transcript(self):
+        out = tr.transcribe(self.audio, model="tiny")
+        outdir = self.audio.parent / "voice_note"
+        self.assertEqual(out, outdir / tr.TRANSCRIPT_TXT)
+
+        # per-file JSON: parses, has a detected language and at least one segment
+        data = json.loads((outdir / "voice_note.json").read_text(encoding="utf-8"))
+        self.assertTrue(data["language"], "voice_note.json has no detected language")
+        self.assertGreater(len(data["segments"]), 0, "voice_note.json has no segments")
+
+        # merged transcript: one speaker throughout, time-ordered
+        merged = json.loads(
+            (outdir / tr.TRANSCRIPT_JSON).read_text(encoding="utf-8")
+        )["segments"]
+        self.assertEqual({s["label"] for s in merged}, {"Speaker"})
+        starts = [s["start"] for s in merged]
+        self.assertEqual(starts, sorted(starts), "segments not ordered by start time")
+
+        # every transcript line matches `[hh:mm:ss] Speaker: <text>`
+        lines = out.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(lines)
+        for line in lines:
+            self.assertRegex(line, _SPEAKER_LINE)
 
 
 if __name__ == "__main__":
