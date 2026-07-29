@@ -2,6 +2,7 @@
 
   scribe capture [out_dir]   record meeting audio (works today)
   scribe transcribe [dir]    faster-whisper transcription (per-track + merged)
+  scribe diarize    [dir]    split 'Them' into 'Them 1..N' speakers (sherpa-onnx, CPU)
   scribe summarize  [dir]    LLM summary of the transcript (default: Claude Code CLI)
 """
 from __future__ import annotations
@@ -10,6 +11,7 @@ import argparse
 import sys
 
 from . import capture as capture_mod
+from . import diarize as diarize_mod
 from . import summarize as summarize_mod
 from . import transcribe as transcribe_mod
 
@@ -26,6 +28,14 @@ def cmd_transcribe(args: argparse.Namespace) -> None:
         out = transcribe_mod.transcribe(args.dir, model=args.model, language=args.language)
         print(out)
     except transcribe_mod.TranscribeError as e:
+        sys.exit(str(e))
+
+
+def cmd_diarize(args: argparse.Namespace) -> None:
+    try:
+        out = diarize_mod.diarize(args.dir, speakers=args.speakers, threshold=args.threshold)
+        print(out)
+    except diarize_mod.DiarizeError as e:
         sys.exit(str(e))
 
 
@@ -61,6 +71,18 @@ def main() -> None:
     t.add_argument("--language", default=None,
                    help="force language e.g. pt/en (default: auto-detect; env SCRIBE_WHISPER_LANG)")
     t.set_defaults(func=cmd_transcribe)
+
+    d = sub.add_parser("diarize",
+                       help="split 'Them' into 'Them 1..N' speakers (sherpa-onnx, CPU)")
+    d.add_argument("dir", nargs="?", default=None,
+                   help="meeting dir with remote.wav + mic.json/remote.json "
+                        "(default: latest recording)")
+    d.add_argument("--speakers", type=int, default=None,
+                   help="known number of remote speakers (default: auto-detect)")
+    d.add_argument("--threshold", type=float, default=None,
+                   help="clustering threshold, larger = fewer speakers "
+                        "(default: 0.65; env SCRIBE_DIARIZE_THRESHOLD)")
+    d.set_defaults(func=cmd_diarize)
 
     s = sub.add_parser("summarize",
                        help="summarize a transcript into summary.md (default: Claude Code CLI)")
