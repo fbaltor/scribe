@@ -172,6 +172,11 @@ class SingleFileResolutionTests(unittest.TestCase):
             loader, _ = _run_single_with_loader(tmp, {"SCRIBE_WHISPER_MODEL": "medium"})
         self.assertEqual(_loaded_model_name(loader), "medium")
 
+    def test_model_default_used_when_no_flag_and_no_env(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            loader, _ = _run_single_with_loader(tmp, {})
+        self.assertEqual(_loaded_model_name(loader), tr.DEFAULT_MODEL)
+
     def test_language_flag_is_passed_to_engine(self):
         with tempfile.TemporaryDirectory() as tmp:
             _, fake = _run_single_with_loader(tmp, {}, language="pt")
