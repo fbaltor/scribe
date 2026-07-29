@@ -89,9 +89,11 @@ class SingleFileOutputsTests(unittest.TestCase):
             _, outdir, _ = _run_single(tmp, name="tiago_task_1.ogg")
             self.assertEqual(outdir, Path(tmp) / "tiago_task_1")
             self.assertTrue(outdir.is_dir())
+            # literal filenames on purpose: the artifact names are a cross-stage
+            # pipeline contract with summarize -- a constant rename must fail here
             self.assertEqual(
                 sorted(p.name for p in outdir.iterdir()),
-                sorted(["tiago_task_1.json", tr.TRANSCRIPT_TXT, tr.TRANSCRIPT_JSON]),
+                sorted(["tiago_task_1.json", "transcript.txt", "transcript.json"]),
             )
 
     def test_stem_json_carries_detected_language_and_stripped_segments(self):
@@ -218,6 +220,23 @@ class SingleFileErrorTests(unittest.TestCase):
                  self.assertRaises(tr.TranscribeError) as cm:
                 tr.transcribe(audio)
         self.assertNotIn("not found", str(cm.exception).lower())
+
+
+    def test_stem_named_transcript_is_rejected_before_model_load(self):
+        # transcript.ogg's per-file json would be transcript.json, colliding with
+        # the merged artifact -- must be rejected up front, naming the conflict,
+        # with no model load and no outputs
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp) / "transcript.ogg"
+            audio.touch()
+            loader = mock.MagicMock()
+            with mock.patch.object(tr, "_load_model", loader), \
+                 contextlib.redirect_stderr(io.StringIO()), \
+                 self.assertRaises(tr.TranscribeError) as cm:
+                tr.transcribe(audio)
+            self.assertIn("transcript.json", str(cm.exception))
+            loader.assert_not_called()
+            self.assertFalse((Path(tmp) / "transcript").exists())
 
 
 class DefaultDirRegressionTests(unittest.TestCase):
