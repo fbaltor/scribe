@@ -412,7 +412,7 @@ def _compose_marker_map(
 def reconcile(
     meeting_dir: str | os.PathLike[str] | None = None,
     *,
-    speakers=None,
+    speakers: int | None = None,
     provider: str | None = None,
     model: str | None = None,
     prompt: str | None = None,
