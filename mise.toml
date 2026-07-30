@@ -45,6 +45,10 @@ run = "python -m scribe transcribe"
 description = "Split 'Them' into 'Them 1..N' via speaker diarization (sherpa-onnx; default: latest recording)"
 run = "python -m scribe diarize"
 
+[tasks.reconcile]
+description = "LLM-merge over-split 'Them N' labels (default: Claude Code CLI; latest recording)"
+run = "python -m scribe reconcile"
+
 [tasks.summarize]
 description = "Summarize a transcript into summary.md (default: Claude Code CLI; latest recording)"
 run = "python -m scribe summarize"

@@ -4,6 +4,7 @@
   scribe transcribe [target] faster-whisper transcription of a meeting dir
                              (per-track + merged) or a single audio file
   scribe diarize    [dir]    split 'Them' into 'Them 1..N' speakers (sherpa-onnx, CPU)
+  scribe reconcile  [dir]    LLM-merge over-split 'Them N' labels (optional)
   scribe summarize  [dir]    LLM summary of the transcript (default: Claude Code CLI)
 """
 from __future__ import annotations
@@ -13,6 +14,7 @@ import sys
 
 from . import capture as capture_mod
 from . import diarize as diarize_mod
+from . import reconcile as reconcile_mod
 from . import summarize as summarize_mod
 from . import transcribe as transcribe_mod
 
@@ -37,6 +39,17 @@ def cmd_diarize(args: argparse.Namespace) -> None:
         out = diarize_mod.diarize(args.dir, speakers=args.speakers, threshold=args.threshold)
         print(out)
     except diarize_mod.DiarizeError as e:
+        sys.exit(str(e))
+
+
+def cmd_reconcile(args: argparse.Namespace) -> None:
+    try:
+        out = reconcile_mod.reconcile(
+            args.dir, speakers=args.speakers, provider=args.provider,
+            model=args.model, prompt=args.prompt,
+        )
+        print(out)
+    except reconcile_mod.ReconcileError as e:
         sys.exit(str(e))
 
 
@@ -86,6 +99,23 @@ def main() -> None:
                         "--speakers): larger = fewer speakers "
                         "(default: 0.65; env SCRIBE_DIARIZE_THRESHOLD)")
     d.set_defaults(func=cmd_diarize)
+
+    r = sub.add_parser("reconcile",
+                       help="LLM-merge over-split 'Them N' labels (default: Claude Code CLI)")
+    r.add_argument("dir", nargs="?", default=None,
+                   help="meeting dir with a diarized transcript.json "
+                        "(default: latest recording)")
+    r.add_argument("--speakers", type=int, default=None,
+                   help="upper bound on real remote speakers (hint passed to the LLM, "
+                        "not a forced count)")
+    r.add_argument("--provider", default=None,
+                   help="reconcile backend (default: claude-code; env SCRIBE_RECONCILE_PROVIDER)")
+    r.add_argument("--model", default=None,
+                   help="provider model (default: provider's own; env SCRIBE_RECONCILE_MODEL)")
+    r.add_argument("--prompt", default=None,
+                   help="override prompt text (env SCRIBE_RECONCILE_PROMPT = path to a "
+                        "prompt file)")
+    r.set_defaults(func=cmd_reconcile)
 
     s = sub.add_parser("summarize",
                        help="summarize a transcript into summary.md (default: Claude Code CLI)")
