@@ -216,6 +216,34 @@ def _dicts(obj):
             yield from _dicts(v)
 
 
+_LABEL_RE = re.compile(r"^(You|Them|Them \d+)$")
+
+
+def _label_stat_blocks(record):
+    """Dicts keyed purely by speaker labels whose values are not labels.
+
+    That is: a per-label statistics block, and never a label->label mapping
+    (the raw merges object), whose values are strings.
+    """
+    for d in _dicts(record):
+        keys = list(d)
+        if (keys
+                and all(isinstance(k, str) and _LABEL_RE.match(k) for k in keys)
+                and any(k.startswith("Them") for k in keys)
+                and all(not isinstance(v, str) for v in d.values())):
+            yield d
+
+
+def _them_seconds(block):
+    """Total remote speaking seconds in a statistics block.
+
+    Seconds are the float leaves (segment counts are ints); `You` is excluded so
+    the total is comparable whether or not a block reports the mic track.
+    """
+    return sum(v for k, entry in block.items() if k.startswith("Them")
+               for v in _scalars(entry) if isinstance(v, float))
+
+
 def _has_label_mapping(node, expected):
     """True if some dict in NODE maps the Them labels exactly as EXPECTED does."""
     for d in _dicts(node):
@@ -490,6 +518,31 @@ class ReconciliationJsonTests(unittest.TestCase):
             any(55.0 in list(_scalars(d["Them 1"])) and 5 in list(_scalars(d["Them 1"]))
                 for d in after),
             "after-stats lack the merged Them 1 (55.0 s / 5 segments)")
+        # merging relabels speech, it never adds or removes any
+        self.assertEqual(_them_seconds(after[0]), _them_seconds(before[0]))
+
+    def test_collapse_to_plain_them_still_records_after_statistics(self):
+        # The collapse path yields the bare label "Them", not "Them N"; its
+        # statistics must survive that, since it is the most aggressive merge.
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = _meeting(tmp)
+            _reconcile(mdir, merges=COLLAPSE_MERGES)
+            record = _read(mdir, "reconciliation.json")
+
+        blocks = list(_label_stat_blocks(record))
+        before = [b for b in blocks if "Them 4" in b]
+        after = [b for b in blocks if "Them" in b]
+        self.assertTrue(before, f"no before-stats block: {record}")
+        self.assertTrue(after, f"no after-stats for the collapsed speaker: {record}")
+
+        total_seconds = sum(secs for secs, _ in STATS.values())     # 80.0
+        total_segments = sum(count for _, count in STATS.values())  # 13
+        entry = list(_scalars(after[0]["Them"]))
+        self.assertIn(total_seconds, entry)
+        self.assertIn(total_segments, entry)
+        # speaking time is conserved across the merge
+        self.assertEqual(_them_seconds(after[0]), _them_seconds(before[0]))
+        self.assertEqual(_them_seconds(after[0]), total_seconds)
 
     def test_describes_only_the_most_recent_run(self):
         with tempfile.TemporaryDirectory() as tmp:
