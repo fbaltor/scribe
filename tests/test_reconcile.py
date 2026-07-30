@@ -255,7 +255,10 @@ class ModuleSurfaceTests(unittest.TestCase):
             self.assertIsNone(params[name].default, name)
 
     def test_module_imports_only_stdlib_and_scribe(self):
-        source = Path(inspect.getsourcefile(rc)).read_text(encoding="utf-8")
+        source_path = inspect.getsourcefile(rc)
+        if source_path is None:  # self.fail() is NoReturn: also narrows the type
+            self.fail("scribe.reconcile has no source file on disk")
+        source = Path(source_path).read_text(encoding="utf-8")
         roots = set()
         for node in ast.walk(ast.parse(source)):
             if isinstance(node, ast.Import):
@@ -487,7 +490,8 @@ class ProviderInputTests(unittest.TestCase):
         self.assertIn(transcript.strip(), doc)
         for label, (seconds, count) in STATS.items():
             rest = _stat_line(doc, label)
-            self.assertIsNotNone(rest, f"no statistics line for {label}: {doc}")
+            if rest is None:  # self.fail() is NoReturn: also narrows the type
+                self.fail(f"no statistics line for {label}: {doc}")
             self.assertRegex(rest, rf"\b{int(seconds)}(\.\d+)?\b",
                              f"{label}: {seconds}s missing from {rest!r}")
             self.assertRegex(rest, rf"(?<![\d.]){count}(?![\d.])",
@@ -530,6 +534,18 @@ class PromptResolutionTests(unittest.TestCase):
                                 env={"SCRIBE_RECONCILE_PROMPT": str(pf)})
         self.assertEqual(_prompt_sent(ctx.run), "PROMPT FROM FILE")
 
+    def test_blank_prompt_env_falls_back_to_the_built_in_default(self):
+        # a whitespace-only path is unset, not an unreadable file
+        with tempfile.TemporaryDirectory() as tmp:
+            mdir = _meeting(tmp)
+            _, default = _reconcile(mdir, merges={})
+            builtin = _prompt_sent(default.run)
+            for value in ("", "   "):
+                with self.subTest(env=repr(value)):
+                    _, ctx = _reconcile(mdir, merges={},
+                                        env={"SCRIBE_RECONCILE_PROMPT": value})
+                    self.assertEqual(_prompt_sent(ctx.run), builtin)
+
     def test_unreadable_prompt_file_raises_reconcile_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             mdir = _meeting(tmp)
@@ -565,8 +581,10 @@ class ProviderResolutionTests(unittest.TestCase):
             _reconcile(mdir, merges={}, provider=flag, env=env)
             return list(_scalars(_read(mdir)["reconciled"]))
 
-    def test_default_provider_is_claude_code_when_env_unset_or_empty(self):
-        for env in ({}, {"SCRIBE_RECONCILE_PROVIDER": ""}):
+    def test_default_provider_when_env_is_unset_empty_or_whitespace(self):
+        # blank env counts as unset, as `scribe/diarize.py` already does
+        for env in ({}, {"SCRIBE_RECONCILE_PROVIDER": ""},
+                    {"SCRIBE_RECONCILE_PROVIDER": "   "}):
             with self.subTest(env=env):
                 self.assertIn("claude-code", self._provider_recorded(env=env))
 
@@ -582,7 +600,7 @@ class ProviderResolutionTests(unittest.TestCase):
                 self.assertIn("claude-code", str(cm.exception))
                 self.assertEqual(_snapshot(mdir), before)
 
-    def test_model_flag_beats_env_and_empty_env_means_unset(self):
+    def test_model_flag_beats_env_and_blank_env_means_unset(self):
         with tempfile.TemporaryDirectory() as tmp:
             mdir = _meeting(tmp)
             _, flagged = _reconcile(mdir, merges={}, model="flag-m",
@@ -593,7 +611,8 @@ class ProviderResolutionTests(unittest.TestCase):
                                  env={"SCRIBE_RECONCILE_MODEL": "env-m"})
             self.assertEqual(_prompt_argv_model(envd.run), "env-m")
 
-            for env in ({}, {"SCRIBE_RECONCILE_MODEL": ""}):
+            for env in ({}, {"SCRIBE_RECONCILE_MODEL": ""},
+                        {"SCRIBE_RECONCILE_MODEL": "   "}):
                 with self.subTest(env=env):
                     _, ctx = _reconcile(mdir, merges={}, env=env)
                     self.assertIsNone(_prompt_argv_model(ctx.run))
