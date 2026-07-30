@@ -615,14 +615,19 @@ class ProviderResolutionTests(unittest.TestCase):
                 self.assertIn("claude-code", self._provider_recorded(env=env))
 
     def test_unknown_provider_from_flag_or_env_lists_available_providers(self):
-        for kwargs, env in (({"provider": "nope"}, {}),
-                            ({}, {"SCRIBE_RECONCILE_PROVIDER": "nope"})):
-            with self.subTest(env=env), tempfile.TemporaryDirectory() as tmp:
+        # Explicit call sites, not a **kwargs unpack: pyright checks an unpacked
+        # dict[str, str] against every keyword-only parameter, which would forbid
+        # any non-str annotation on the module's public signature.
+        for source, env, call in (
+            ("flag", {}, lambda mdir: rc.reconcile(mdir, provider="nope")),
+            ("env", {"SCRIBE_RECONCILE_PROVIDER": "nope"}, lambda mdir: rc.reconcile(mdir)),
+        ):
+            with self.subTest(source=source, env=env), tempfile.TemporaryDirectory() as tmp:
                 mdir = _meeting(tmp)
                 before = _snapshot(mdir)
                 with _env(**env), _provider(stdout=_response({})), \
                      self.assertRaises(rc.ReconcileError) as cm:
-                    rc.reconcile(mdir, **kwargs)
+                    call(mdir)
                 self.assertIn("claude-code", str(cm.exception))
                 self.assertEqual(_snapshot(mdir), before)
 
