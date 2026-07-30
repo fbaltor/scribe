@@ -1,9 +1,10 @@
 # scribe
 
 Local, **bot-free** meeting note-taker. No bot joins the call — audio is
-captured on-device from your own machine, then transcribed and summarized
-locally (or with a cloud LLM by choice). Privacy-first; the audio never leaves
-the box unless you decide to send the *text* transcript out.
+captured on-device from your own machine and transcribed locally; the optional
+`reconcile` stage and the `summarize` stage call an LLM (a cloud one by
+default, swappable). Privacy-first; the audio never leaves the box, and the
+*text* transcript only goes out on the stages you choose to run.
 
 Built for a CPU-only Linux laptop (PipeWire), but the design is portable.
 
@@ -233,9 +234,9 @@ leaves the box. Overrides follow the usual `flag > env > default` rule:
 Ordering and staleness: run `reconcile` *after* `diarize`, and if you already
 ran `summarize`, re-run it afterwards so the summary sees the merged labels.
 Re-running `diarize` restores the acoustic labels — the intended reset path —
-and orphans `reconciliation.json` plus the `reconciled` marker until you
-reconcile again; re-running `transcribe` orphans the diarize and reconcile
-artifacts both.
+clearing the `reconciled` marker and leaving `reconciliation.json` orphaned
+until you reconcile again; re-running `transcribe` orphans the diarize and
+reconcile artifacts both.
 
 ## Summarize
 
@@ -276,7 +277,8 @@ The pipeline (capture → transcribe → summarize) works end to end. Next:
 
 All inference is CPU. `small` keeps roughly real-time pace for transcription
 (batch, after the meeting); local summaries with a 3B/7B model run in minutes.
-Hybrid path (local transcript → cloud summary) is the pragmatic default.
+Hybrid path (local capture/transcribe/diarize → cloud LLM stages) is the
+pragmatic default.
 
 ## Requirements
 

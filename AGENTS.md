@@ -11,9 +11,9 @@ Instructions for AI agents (and humans) working in this repo.
 ## Project shape
 
 - Pipeline stages: `capture → transcribe → diarize (optional) → reconcile (optional)
-  → summarize`; one module
-  per stage in `scribe/`, CLI wiring in `scribe/__main__.py` (`cmd_*` handler +
-  subparser per stage, module error → `sys.exit(str(e))`).
+  → summarize`; one module per stage in `scribe/`, CLI wiring in
+  `scribe/__main__.py` (`cmd_*` handler + subparser per stage, module error →
+  `sys.exit(str(e))`).
 - Repo idioms: plain functions; one `<Stage>Error(RuntimeError)` per module;
   `flag > env > default` resolvers where an **empty env var counts as unset**;
   `_latest_meeting()` deliberately duplicated per module; heavy deps lazy-imported
