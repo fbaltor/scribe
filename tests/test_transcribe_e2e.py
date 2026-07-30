@@ -43,9 +43,13 @@ def _has_opus_encoder() -> bool:
     test: any other failure inside ``_encode_ogg_opus`` must surface as a real
     failure rather than a silent skip that would test nothing.
     """
-    import av
+    import av.codec
 
-    return "libopus" in av.codecs_available
+    try:
+        av.codec.Codec("libopus", "w")  # "w" = encoder specifically
+    except Exception:  # noqa: BLE001 - any failure to resolve it means "cannot encode"
+        return False
+    return True
 
 
 def _encode_ogg_opus(src_wav: Path, dst: Path) -> None:
