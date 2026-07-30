@@ -4,9 +4,17 @@ recordings/
 *.wav
 *.flac
 *.mp3
+*.ogg
+*.oga
+*.opus
+*.m4a
 *.txt
 *.srt
 *.vtt
+# transcript.json / <stem>.json carry the full transcript text, and single-file
+# mode writes them next to the source audio - i.e. possibly inside the repo.
+*.json
+summary.md
 
 # ...except the tiny real-audio e2e fixture clip (committed on purpose)
 !tests/fixtures/**
