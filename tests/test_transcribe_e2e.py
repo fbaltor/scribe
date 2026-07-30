@@ -36,6 +36,18 @@ _LINE = re.compile(r"^\[\d{2}:\d{2}:\d{2}\] (You|Them): .+")
 _SPEAKER_LINE = re.compile(r"^\[\d{2}:\d{2}:\d{2}\] Speaker: .+")
 
 
+def _has_opus_encoder() -> bool:
+    """Whether the installed ``av`` build can *encode* Opus (production only decodes).
+
+    Probed separately so a missing encoder is the only thing that skips the
+    test: any other failure inside ``_encode_ogg_opus`` must surface as a real
+    failure rather than a silent skip that would test nothing.
+    """
+    import av
+
+    return "libopus" in av.codecs_available
+
+
 def _encode_ogg_opus(src_wav: Path, dst: Path) -> None:
     """Re-encode ``src_wav`` into Ogg/Opus at 48 kHz mono (raises if unavailable).
 
@@ -118,10 +130,9 @@ class TranscribeSingleFileE2ETests(unittest.TestCase):
         # transcribe() writes its output dir as a sibling of the audio.
         self._tmp = tempfile.TemporaryDirectory()
         self.audio = Path(self._tmp.name) / "voice_note.opus"
-        try:
-            _encode_ogg_opus(FIXTURE / "mic.wav", self.audio)
-        except Exception as e:  # noqa: BLE001 - no libopus build is a skip, not a failure
-            self.skipTest(f"cannot encode Ogg/Opus with the installed av: {e}")
+        if not _has_opus_encoder():
+            self.skipTest("the installed av build has no libopus encoder")
+        _encode_ogg_opus(FIXTURE / "mic.wav", self.audio)
 
     def tearDown(self):
         self._tmp.cleanup()
