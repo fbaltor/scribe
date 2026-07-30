@@ -189,6 +189,22 @@ def _scalars(obj):
         yield obj
 
 
+def _scalar_paths(obj, prefix=()):
+    """(path, value) for every scalar leaf; path is its sequence of keys/indices.
+
+    Lets a test target the slot a value lives in -- rather than "some leaf
+    somewhere equals X" -- without knowing the key names.
+    """
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _scalar_paths(v, prefix + (k,))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from _scalar_paths(v, prefix + (i,))
+    else:
+        yield prefix, obj
+
+
 def _dicts(obj):
     """Every dict node in a nested JSON structure."""
     if isinstance(obj, dict):
@@ -396,12 +412,22 @@ class MarkerTests(unittest.TestCase):
         self.assertTrue(_has_label_mapping(marker, SIMPLE_FINAL),
                         f"no complete original->final mapping in marker: {marker}")
 
-    def test_absent_speakers_hint_is_recorded_as_null(self):
+    def test_absent_speakers_hint_is_null_in_the_same_slot_that_holds_it(self):
+        # Differential: whichever slot carries the hint in a speakers=2 run must
+        # carry null (not a missing key, not another sentinel) in a run without.
         with tempfile.TemporaryDirectory() as tmp:
-            mdir = _meeting(tmp)
-            _reconcile(mdir, merges=SIMPLE_MERGES)
-            marker = _read(mdir)["reconciled"]
-        self.assertIn(None, list(_scalars(marker)))
+            hinted_dir = _meeting(tmp, name="2026-07-29_140000")
+            plain_dir = _meeting(tmp, name="2026-07-29_150000")
+            _reconcile(hinted_dir, merges=SIMPLE_MERGES, speakers=2)
+            _reconcile(plain_dir, merges=SIMPLE_MERGES)
+            hinted = dict(_scalar_paths(_read(hinted_dir)["reconciled"]))
+            plain = dict(_scalar_paths(_read(plain_dir)["reconciled"]))
+
+        slots = [p for p, v in hinted.items() if v == 2 and not isinstance(v, bool)]
+        self.assertTrue(slots, f"speakers=2 is not recorded in the marker: {hinted}")
+        self.assertTrue(
+            any(p in plain and plain[p] is None for p in slots),
+            f"no hint slot {slots} holds null without speakers: {plain}")
 
     def test_rerun_replaces_params_and_composes_mapping_back_to_diarize_labels(self):
         # run 1 merges Them 2 into Them 1 (Them 3 -> "Them 2", Them 4 -> "Them 3");
@@ -659,25 +685,47 @@ class ClaudeCodeProviderTests(unittest.TestCase):
         self.assertIn("input", ctx.run.call_args.kwargs)
         self.assertIn("Them 1", ctx.run.call_args.kwargs["input"])
 
-    def test_provider_failures_each_raise_reconcile_error_without_touching_files(self):
+    def test_provider_failures_each_raise_an_actionable_error_without_touching_files(self):
+        # Each message must name ITS failure mode -- enough for a user to act on,
+        # and enough to tell an actionable error from a stringified traceback.
+        # Content, not phrasing: alternatives keep the wording free.
         cases = {
-            "missing_binary": mock.MagicMock(side_effect=FileNotFoundError("claude")),
-            "timeout": mock.MagicMock(
-                side_effect=subprocess.TimeoutExpired(cmd=["claude"], timeout=1)),
-            "nonzero_exit": mock.MagicMock(
-                return_value=_run_result(returncode=2, stderr="upstream boom")),
-            "empty_output": mock.MagicMock(return_value=_run_result(stdout="   ")),
+            "missing_binary": (
+                mock.MagicMock(side_effect=FileNotFoundError("claude")),
+                lambda low: "claude" in low
+                and any(k in low for k in ("install", "not found", "path")),
+                "name the claude CLI and how to get it",
+            ),
+            "timeout": (
+                mock.MagicMock(
+                    side_effect=subprocess.TimeoutExpired(cmd=["claude"], timeout=1)),
+                lambda low: any(k in low for k in ("timed out", "timeout"))
+                and re.search(r"\d", low) is not None,
+                "say it timed out and after how long",
+            ),
+            "nonzero_exit": (
+                mock.MagicMock(
+                    return_value=_run_result(returncode=2, stderr="upstream boom")),
+                lambda low: "upstream boom" in low,
+                "surface the provider's own stderr",
+            ),
+            "empty_output": (
+                mock.MagicMock(return_value=_run_result(stdout="   ")),
+                lambda low: "empty" in low,
+                "say the response was empty",
+            ),
         }
-        for name, run in cases.items():
+        for name, (run, is_actionable, expectation) in cases.items():
             with self.subTest(case=name), tempfile.TemporaryDirectory() as tmp:
                 mdir = _meeting(tmp)
                 before = _snapshot(mdir)
                 with _env(), _provider(run=run), \
                      self.assertRaises(rc.ReconcileError) as cm:
                     rc.reconcile(mdir)
-                self.assertTrue(str(cm.exception).strip())
-                if name == "nonzero_exit":
-                    self.assertIn("upstream boom", str(cm.exception))
+                msg = str(cm.exception)
+                self.assertNotIn("Traceback", msg)
+                self.assertTrue(is_actionable(msg.lower()),
+                                f"{name}: message should {expectation}, got {msg!r}")
                 self.assertEqual(_snapshot(mdir), before)
 
 
@@ -698,6 +746,9 @@ class ResponseValidationTests(unittest.TestCase):
         "invented_target": _response({"Them 1": "Them 9"}),
         "you_as_source": _response({"You": "Them 1"}),
         "you_as_target": _response({"Them 1": "You"}),
+        # the tolerance is ONE fence: a second wrapping layer is not unwrapped
+        "double_fence": "```json\n```json\n" + _response(SIMPLE_MERGES) + "\n```\n```",
+        "unterminated_fence": "```json\n" + _response(SIMPLE_MERGES),
     }
 
     def test_invalid_responses_raise_and_modify_no_file(self):
