@@ -45,6 +45,41 @@ class _FakeModel:
         return iter(segments), types.SimpleNamespace(language=lang)
 
 
+class _FailingModel:
+    """Stand-in for a loaded model whose decode blows up (corrupt / non-audio input).
+
+    Mirrors _FakeModel's call signature so the seam is exercised identically; the
+    engine itself (faster-whisper / PyAV) is never imported.
+    """
+
+    def __init__(self, exc):
+        self.exc = exc
+        self.calls = []  # basenames the engine was asked to decode
+
+    def transcribe(self, audio, beam_size=None, vad_filter=None, language=None):
+        self.calls.append(Path(audio).name)
+        raise self.exc
+
+
+# Realistic engine failures for the two sources named in the contract: a file that
+# is not audio at all, and a truncated/corrupt voice note. Messages are verbatim-
+# flavored PyAV/faster-whisper text; the exception *types* differ on purpose.
+DECODE_FAILURES = [
+    ("non-audio file", RuntimeError("Invalid data found when processing input")),
+    ("truncated voice note", ValueError("Failed to load audio: EOF while reading data")),
+]
+
+
+@contextlib.contextmanager
+def _decoding_fails(exc):
+    """Patch the engine seam with a model whose ``transcribe()`` raises ``exc``."""
+    model = _FailingModel(exc)
+    with mock.patch.object(tr, "_load_model", return_value=model), \
+         mock.patch.dict("os.environ", {}, clear=True), \
+         contextlib.redirect_stderr(io.StringIO()):
+        yield model
+
+
 def _run_single(tmp, name="voice_note.ogg", segs=None, lang="en", env=None, **kwargs):
     """Touch a fake audio file in ``tmp`` and transcribe it with the engine mocked.
 
@@ -288,6 +323,106 @@ class CliSingleFileTests(unittest.TestCase):
         help_text = " ".join(out.getvalue().split()).lower()  # undo argparse wrapping
         self.assertIn("meeting dir", help_text)
         self.assertIn("audio file", help_text)
+
+
+class DecodeFailureTests(unittest.TestCase):
+    """An engine explosion mid-decode must surface as a named TranscribeError."""
+
+    def test_decode_failure_raises_transcribe_error_naming_the_offending_file(self):
+        for case, exc in DECODE_FAILURES:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                audio = Path(tmp) / "voice_note.ogg"
+                audio.touch()
+                with _decoding_fails(exc), self.assertRaises(tr.TranscribeError) as cm:
+                    tr.transcribe(audio)
+                # the message must identify WHICH file failed, and keep the engine's
+                # own reason so the failure is diagnosable
+                self.assertIn("voice_note.ogg", str(cm.exception))
+                self.assertIn(str(exc), str(cm.exception))
+
+    def test_decode_failure_removes_the_derived_output_dir(self):
+        for case, exc in DECODE_FAILURES:
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
+                audio = Path(tmp) / "voice_note.ogg"
+                audio.touch()
+                with _decoding_fails(exc), self.assertRaises(tr.TranscribeError):
+                    tr.transcribe(audio)
+                self.assertFalse((Path(tmp) / "voice_note").exists())
+
+    def test_decode_failure_leaves_a_preexisting_output_dir_and_its_contents_alone(self):
+        # the run did not create the dir, so cleanup must not delete it
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp) / "voice_note.ogg"
+            audio.touch()
+            outdir = Path(tmp) / "voice_note"
+            outdir.mkdir()
+            keep = outdir / "notes.md"
+            keep.write_text("hand-written notes", encoding="utf-8")
+            with _decoding_fails(RuntimeError("Invalid data found when processing input")), \
+                 self.assertRaises(tr.TranscribeError):
+                tr.transcribe(audio)
+            self.assertTrue(outdir.is_dir())
+            self.assertEqual(keep.read_text(encoding="utf-8"), "hand-written notes")
+
+    def test_cli_decode_failure_exits_with_message_not_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp) / "voice_note.ogg"
+            audio.touch()
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(sys, "argv", ["scribe", "transcribe", str(audio)]), \
+                 _decoding_fails(RuntimeError("Invalid data found when processing input")), \
+                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                 self.assertRaises(SystemExit) as cm:
+                cli.main()
+        code = cm.exception.code
+        self.assertIsInstance(code, str)  # sys.exit(message) -> nonzero exit, no traceback
+        self.assertIn("voice_note.ogg", str(code))
+        self.assertEqual(len(str(code).splitlines()), 1)  # one line, not a dumped traceback
+        self.assertEqual(out.getvalue(), "")  # no transcript path claimed on failure
+
+
+class CaptureDirCollisionTests(unittest.TestCase):
+    """The derived <stem>/ dir must never be written into if it is a capture dir."""
+
+    def test_stem_dir_holding_a_capture_track_is_rejected_before_model_load(self):
+        for track in ("mic.wav", "remote.wav"):
+            with self.subTest(track=track), tempfile.TemporaryDirectory() as tmp:
+                audio = Path(tmp) / "standup.ogg"
+                audio.touch()
+                meeting = Path(tmp) / "standup"
+                meeting.mkdir()
+                (meeting / track).touch()
+                existing = meeting / tr.TRANSCRIPT_TXT
+                existing.write_text("[00:00:01] You: prior meeting\n", encoding="utf-8")
+                loader = mock.MagicMock()
+                with mock.patch.object(tr, "_load_model", loader), \
+                     mock.patch.dict("os.environ", {}, clear=True), \
+                     contextlib.redirect_stderr(io.StringIO()), \
+                     self.assertRaises(tr.TranscribeError) as cm:
+                    tr.transcribe(audio)
+                self.assertIn(str(meeting), str(cm.exception))
+                loader.assert_not_called()  # rejected before any model load
+                # the captured meeting's artifacts survive untouched
+                self.assertEqual(
+                    existing.read_text(encoding="utf-8"),
+                    "[00:00:01] You: prior meeting\n",
+                )
+                self.assertFalse((meeting / "standup.json").exists())
+                self.assertFalse((meeting / tr.TRANSCRIPT_JSON).exists())
+
+    def test_existing_non_capture_stem_dir_is_still_written_into(self):
+        # only capture dirs are protected: an ordinary pre-existing stem dir keeps
+        # the documented re-run overwrite semantics
+        with tempfile.TemporaryDirectory() as tmp:
+            outdir = Path(tmp) / "voice_note"
+            outdir.mkdir()
+            stray = outdir / "notes.md"
+            stray.write_text("hand-written notes", encoding="utf-8")
+            out, _, _ = _run_single(tmp, segs=[_seg(0.0, 1.0, "hello")])
+            self.assertEqual(out, outdir / tr.TRANSCRIPT_TXT)
+            self.assertEqual(out.read_text(encoding="utf-8"), "[00:00:00] Speaker: hello\n")
+            self.assertTrue((outdir / "voice_note.json").exists())
+            self.assertEqual(stray.read_text(encoding="utf-8"), "hand-written notes")
 
 
 if __name__ == "__main__":
