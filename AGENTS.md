@@ -10,7 +10,8 @@ Instructions for AI agents (and humans) working in this repo.
 
 ## Project shape
 
-- Pipeline stages: `capture → transcribe → diarize (optional) → summarize`; one module
+- Pipeline stages: `capture → transcribe → diarize (optional) → reconcile (optional)
+  → summarize`; one module
   per stage in `scribe/`, CLI wiring in `scribe/__main__.py` (`cmd_*` handler +
   subparser per stage, module error → `sys.exit(str(e))`).
 - Repo idioms: plain functions; one `<Stage>Error(RuntimeError)` per module;
@@ -46,6 +47,14 @@ Instructions for AI agents (and humans) working in this repo.
   threshold tuning over forced counts on this kind of audio; re-runs are cheap by
   design (no re-transcription). Full evidence:
   `docs/research/2026-07-28-speaker-diarization-cpu-options.md`.
+- **Composed strategy with `reconcile` (2026-07-29, real 13-min 5-participant
+  call):** diarize acoustically at a *low* threshold so it errs toward
+  over-splitting, then let `reconcile` merge from conversational evidence — an LLM
+  can merge labels but can never split one. Measured: threshold 0.5 → 7 labels;
+  `reconcile --speakers 5` → 4 labels, 292 segments and total speaking seconds
+  conserved exactly. Caveat: the hint is an upper bound the model may **undershoot**
+  (5 hinted, 5 real, 4 returned), and an over-merge is not undoable from within
+  reconcile — reset by re-running `diarize`.
 
 ## Docs layout
 

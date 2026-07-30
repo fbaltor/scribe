@@ -14,6 +14,7 @@ Built for a CPU-only Linux laptop (PipeWire), but the design is portable.
 | Capture | `scribe capture` | ✅ works |
 | Transcribe | `scribe transcribe` | ✅ works (faster-whisper, multilingual `small`) |
 | Diarize (optional) | `scribe diarize` | ✅ works (sherpa-onnx, CPU) |
+| Reconcile (optional) | `scribe reconcile` | ✅ works (LLM label merge; Claude Code CLI) |
 | Summarize | `scribe summarize` | ✅ works (Claude Code CLI; provider-agnostic) |
 
 ## Setup (mise)
@@ -37,6 +38,7 @@ mise run dev            # install deps into .venv (needed for transcribe)
 mise run capture        # record (Ctrl-C to stop)
 mise run transcribe     # transcribe the latest recording
 mise run diarize        # optional: split 'Them' into 'Them 1..N'
+mise run reconcile      # optional: LLM-merge over-split 'Them N' labels
 mise run summarize      # summarize the latest transcript -> summary.md
 ```
 
@@ -125,7 +127,10 @@ byte-identical to what `transcribe` wrote.
 values merge more aggressively into fewer speakers. Passing `--speakers N`
 fixes the cluster count, so the threshold is ignored. Auto mode also folds
 speakers with under ~15 s of total speech into their nearest neighbor instead
-of giving them a label; a forced `--speakers N` bypasses that filter too.
+of giving them a label; a forced `--speakers N` bypasses that filter too. If a
+low threshold leaves too *many* labels (one person split across several
+`Them N`), the optional `reconcile` stage below merges them back from
+conversational evidence.
 
 Re-running is cheap: only the audio is re-diarized (no re-transcription), so
 tuning `--threshold` / `--speakers` costs minutes, not the hour a long
@@ -144,6 +149,93 @@ voices; short interjections and rapid exchanges occasionally get the wrong
 label; quality degrades with 4+ remote speakers or very similar voices.
 Background and benchmarks:
 [docs/research/2026-07-28-speaker-diarization-cpu-options.md](docs/research/2026-07-28-speaker-diarization-cpu-options.md).
+
+## Reconcile (optional)
+
+```bash
+mise run reconcile                                   # latest recording
+python -m scribe reconcile recordings/<ts>           # a specific meeting
+python -m scribe reconcile --speakers 5              # hint: at most 5 real remote speakers
+python -m scribe reconcile --model opus              # pass a model to the backend
+```
+
+Acoustic diarization on compressed meeting audio tends to **over-split**: one
+real person comes back as several `Them N`. Text carries the complementary
+evidence — a question is not answered by its asker, one "I" finishes a thought
+across a label boundary, people use each other's names — so the two stages
+compose: run `diarize` at a *lower* `--threshold` so it errs toward
+over-splitting, then let `reconcile` merge semantically. (The over-split
+evidence comes from the same benchmarking as the diarize notes:
+[docs/research/2026-07-28-speaker-diarization-cpu-options.md](docs/research/2026-07-28-speaker-diarization-cpu-options.md).)
+
+The stage sends the labeled transcript plus per-label speaking-time statistics
+(and your `--speakers` hint) to an LLM, and the model answers with **only a
+merge mapping — never transcript text**, e.g. `{"Them 6": "Them 4"}`. That
+mapping is validated mechanically against the labels actually present (unknown
+or invented labels, `You`, self-merges and cycles are all refused, with nothing
+written) and then applied by the code, so the model cannot rewrite a single
+word of what was said. Surviving labels are renumbered by speaking time, the
+same rule `diarize` uses; if a merge leaves only one remote speaker, the labels
+collapse to plain `Them`.
+
+**It merges but never splits.** An LLM can tell from conversational evidence
+that two labels are one person, but it can never split a label — the text
+inside one holds no boundary evidence. Three consequences worth internalizing:
+
+- **Check the surviving speaker count after each run** — the stderr summary
+  reports it (`-> merged 3 label(s); 4 remote speaker(s) remain`). The model
+  may undershoot your hint: on a real 13-minute call with 5 remote
+  participants, diarized at threshold 0.5 into 7 labels, `--speakers 5`
+  came back with 4.
+- **An over-merge cannot be undone from within `reconcile`.** Re-running it
+  only merges further. The reset is re-running `diarize` (cheap — no
+  re-transcription) and reconciling again with a tighter `--prompt` or no hint
+  at all.
+- **`--speakers` means different things on adjacent stages.**
+  `diarize --speakers N` *forces* exactly N acoustic clusters;
+  `reconcile --speakers N` is an *upper-bound hint* passed to the LLM, which
+  may return fewer (or ignore it). `mise run diarize --speakers 5 && mise run
+  reconcile --speakers 5` reads like one setting but is two different ones.
+
+Segments themselves are never touched: only `label` values change, so segment
+count, timestamps and text are preserved exactly (verified on that same real
+run: 292 segments and total speaking seconds identical before and after, one
+`claude -p` call). With fewer than two numbered `Them N` labels there is
+nothing to merge, so the stage exits successfully **without calling the LLM**
+and without writing anything. An empty merge mapping ("all labels are distinct
+people") is a valid answer: the transcript is left byte-identical and the run
+is still recorded — note that this byte-identity assumes the input is already
+diarize-ranked by speaking time, since `reconcile` renumbers unconditionally; a
+hand-edited or mis-ranked `transcript.json` gets its labels rewritten even when
+nothing merges.
+
+Writes into the meeting dir:
+
+- `transcript.txt` / `transcript.json` — rewritten with the merged labels; the
+  JSON keeps its `diarized` marker and gains a `reconciled` one (provider,
+  model, hint, and a label map that stays **cumulative** back to the labels
+  `diarize` originally emitted, even across repeated reconcile runs).
+- `reconciliation.json` — parameters, per-label statistics before and after,
+  the raw mapping as the model returned it, and its rationale. It describes the
+  **last** reconcile run only.
+
+**Provider-agnostic, one backend shipped** — the same seam as `summarize`. The
+default `claude-code` provider shells out to the
+[Claude Code](https://www.claude.com/product/claude-code) CLI (`claude -p`): no
+API key, no extra dependency, one call per run. Only the *text* transcript is
+sent to the provider — the same privacy boundary as `summarize`; audio never
+leaves the box. Overrides follow the usual `flag > env > default` rule:
+
+- `--provider` / `SCRIBE_RECONCILE_PROVIDER` — backend (default `claude-code`).
+- `--model` / `SCRIBE_RECONCILE_MODEL` — backend model (default: the backend's own).
+- `--prompt` (literal text) / `SCRIBE_RECONCILE_PROMPT` (path to a prompt file).
+
+Ordering and staleness: run `reconcile` *after* `diarize`, and if you already
+ran `summarize`, re-run it afterwards so the summary sees the merged labels.
+Re-running `diarize` restores the acoustic labels — the intended reset path —
+and orphans `reconciliation.json` plus the `reconciled` marker until you
+reconcile again; re-running `transcribe` orphans the diarize and reconcile
+artifacts both.
 
 ## Summarize
 
@@ -193,4 +285,5 @@ Hybrid path (local transcript → cloud summary) is the pragmatic default.
 - `faster-whisper` for transcribe, `sherpa-onnx` + `soundfile` for diarize
   (installed via `mise run dev`).
 - The `claude` CLI ([Claude Code](https://www.claude.com/product/claude-code)) for the
-  default summarize backend; optionally Ollama / an API key for other backends later.
+  default **summarize and reconcile** backends; optionally Ollama / an API key for
+  other backends later.
