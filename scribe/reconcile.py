@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,8 @@ RECONCILIATION_JSON = "reconciliation.json"
 TIMEOUT = 300                       # seconds to wait for the provider (as summarize)
 
 THEM_RE = re.compile(r"^Them \d+$")
+# Statistics also cover the plain "Them" a single-survivor collapse produces.
+ANY_THEM_RE = re.compile(r"^Them(?: \d+)?$")
 # One wrapping Markdown fence is tolerated (a deterministic unwrap, not a re-ask).
 FENCE_RE = re.compile(r"^```(?:json)?[ \t]*\r?\n(?P<body>.*)\r?\n```$", re.DOTALL)
 
@@ -189,7 +192,8 @@ def _resolve_speakers_hint(cli: object) -> int | None:
     """
     if cli is None:
         return None
-    if not isinstance(cli, int) or cli < 1:
+    # bool subclasses int: True must not slip through as a headcount of 1.
+    if not isinstance(cli, int) or isinstance(cli, bool) or cli < 1:
         raise ReconcileError("--speakers must be a positive integer.")
     return cli
 
@@ -209,21 +213,28 @@ def _latest_meeting() -> Path:
 
 
 def _label_number(label: str) -> int:
-    """The N in ``"Them N"`` (used for the renumbering tiebreak)."""
-    return int(label.split()[1])
+    """The N in ``"Them N"``, 0 for the plain ``"Them"`` (renumbering tiebreak / ordering)."""
+    parts = label.split()
+    return int(parts[1]) if len(parts) > 1 else 0
 
 
 def _remote_labels(segments: list[dict]) -> set[str]:
-    """The distinct numbered remote labels (``"Them N"``) currently in use."""
+    """The distinct *numbered* remote labels (``"Them N"``) currently in use.
+
+    Deliberately strict: this set drives the merge mapping's membership rule and
+    the "fewer than two labels, nothing to reconcile" early exit, both of which
+    are about labels diarize actually split. Statistics use the wider
+    ``ANY_THEM_RE`` so a collapsed plain ``"Them"`` still gets reported.
+    """
     return {s["label"] for s in segments if THEM_RE.match(str(s["label"]))}
 
 
 def _label_stats(segments: list[dict]) -> dict[str, dict]:
-    """Per numbered remote label: total speaking seconds + segment count."""
+    """Per remote label (``"Them N"`` *or* a collapsed plain ``"Them"``): seconds + count."""
     stats: dict[str, dict] = {}
     for seg in segments:
         label = str(seg["label"])
-        if not THEM_RE.match(label):
+        if not ANY_THEM_RE.match(label):
             continue
         entry = stats.setdefault(label, {"seconds": 0.0, "segments": 0})
         entry["seconds"] += float(seg["end"]) - float(seg["start"])
@@ -339,17 +350,35 @@ def _renumber(segments: list[dict]) -> tuple[list[dict], dict[str, str]]:
     return out, rename
 
 
+def _artifact_mode(path: Path) -> int:
+    """The mode a rewritten ``path`` should keep: its own, else the umask default.
+
+    ``mkstemp`` creates at 0600 and ``os.replace`` carries that mode onto the
+    final path, so without this an existing 0644 ``transcript.txt`` would be
+    silently tightened to 0600 (and flip back on the next `scribe diarize`).
+    """
+    try:
+        return stat.S_IMODE(path.stat().st_mode)
+    except OSError:
+        umask = os.umask(0)  # read-only use: restored immediately
+        os.umask(umask)
+        return 0o666 & ~umask
+
+
 def _write_atomic(path: Path, text: str) -> None:
     """Write ``text`` to ``path`` atomically (temp file alongside + ``os.replace``).
 
     The diarize model-cache atomicity pattern applied to text artifacts: no
     torn file ever sits at a final path, so an interrupted run is recovered by
-    simply re-running the stage.
+    simply re-running the stage. The target's permissions are preserved (see
+    ``_artifact_mode``) -- unlike diarize, this rewrites files that already exist.
     """
+    mode = _artifact_mode(path)
     fd, tmp = tempfile.mkstemp(dir=path.parent, suffix=".part")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
+        os.chmod(tmp, mode)
         os.replace(tmp, path)
     except OSError as e:
         raise ReconcileError(f"Could not write {path}: {e}") from e
@@ -381,6 +410,19 @@ def _read_transcript(mdir: Path) -> dict:
             f"{TRANSCRIPT_JSON} in {mdir} has no diarized labels - "
             "run `scribe diarize` first."
         )
+    segments = data["segments"]
+    if not isinstance(segments, list):
+        raise ReconcileError(f"Could not read segments from {path}.")
+    # Every later step indexes these fields; a hand-edited or truncated file
+    # must surface as a ReconcileError, never as a traceback from deep inside.
+    for i, seg in enumerate(segments):
+        try:
+            float(seg["start"])
+            float(seg["end"])
+            str(seg["label"])
+            str(seg["text"])
+        except (KeyError, IndexError, TypeError, ValueError) as e:
+            raise ReconcileError(f"Malformed segment {i} in {path}: {e}") from e
     return data
 
 
@@ -391,7 +433,9 @@ def _compose_marker_map(
 
     Keeps the marker traceable to the labels *diarize* originally emitted across
     re-runs. A missing, foreign or hand-edited prior marker is ignored (this
-    run's map stands on its own).
+    run's map stands on its own) -- including a *partial* one: composing through
+    a prior map that does not cover every label this run saw would silently drop
+    the uncovered ones from the marker.
     """
     if not isinstance(prior, dict):
         return this_run
@@ -402,6 +446,8 @@ def _compose_marker_map(
         isinstance(k, str) and isinstance(v, str) and v in labels
         for k, v in prior_map.items()
     ):
+        return this_run
+    if set(prior_map.values()) != labels:
         return this_run
     return {orig: this_run[prev] for orig, prev in prior_map.items()}
 
