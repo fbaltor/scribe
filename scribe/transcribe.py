@@ -10,6 +10,8 @@ Produces a chronological, speaker-labeled transcript using faster-whisper
 - Single audio file (e.g. a WhatsApp voice note; any format faster-whisper/PyAV
   decodes): transcribed alone, every segment labeled "Speaker". Outputs land in
   a sibling dir named after the file's stem (``x/note.ogg`` -> ``x/note/``).
+  That dir is refused if it is itself a capture dir, and is removed again if
+  the run fails before writing anything into it.
 
 Writes (into the meeting dir / the stem dir):
 
@@ -23,6 +25,7 @@ per source, so a mixed-language call is handled correctly. CPU-only, int8.
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sys
@@ -107,15 +110,21 @@ def _transcribe_track(model, wav: Path, language: str | None) -> tuple[list[dict
 
     ``segments`` is a list of ``{start, end, text}`` dicts. This is the only place
     that touches faster-whisper objects -- everything downstream is plain dicts.
+    Any engine failure (undecodable / corrupt input) is re-raised as a
+    ``TranscribeError`` naming the offending file.
     """
-    segments, info = model.transcribe(
-        str(wav), beam_size=BEAM_SIZE, vad_filter=VAD_FILTER, language=language
-    )
-    segs = [
-        {"start": float(s.start), "end": float(s.end), "text": s.text.strip()}
-        for s in segments
-    ]
-    return segs, info.language
+    try:
+        segments, info = model.transcribe(
+            str(wav), beam_size=BEAM_SIZE, vad_filter=VAD_FILTER, language=language
+        )
+        segs = [
+            {"start": float(s.start), "end": float(s.end), "text": s.text.strip()}
+            for s in segments
+        ]
+        language_detected = info.language
+    except Exception as e:  # noqa: BLE001 - any decode/engine failure is a TranscribeError
+        raise TranscribeError(f"Could not decode {wav.name}: {e}") from e
+    return segs, language_detected
 
 
 def _merge(tracks: list[tuple[str, list[dict]]]) -> list[dict]:
@@ -203,6 +212,13 @@ def transcribe(
     outputs land in a sibling dir named after the file's stem, created if
     missing. Either way, per-source JSON is written, then the segments are
     merged into ``transcript.txt`` (+ ``transcript.json``).
+
+    Raises ``TranscribeError`` if the input cannot be decoded (naming the file),
+    or if the derived stem dir is itself a `scribe capture` dir (holding
+    ``mic.wav`` / ``remote.wav``) -- checked before the model is loaded, so a
+    captured meeting is never overwritten. A stem dir this run created is
+    removed again if the run fails before writing anything; a pre-existing dir
+    is always left alone.
     """
     path = Path(target).expanduser() if target else _latest_meeting()
     sources: list[tuple[Path, str]]
@@ -214,11 +230,27 @@ def transcribe(
                 "rename the file first"
             )
         out_dir = path.parent / path.stem
+        if any((out_dir / fname).exists() for fname in TRACKS):
+            raise TranscribeError(
+                f"Cannot transcribe {path.name}: its output dir {out_dir} is a "
+                "`scribe capture` dir - transcribe that dir directly, or rename "
+                "the file first"
+            )
+        created = not out_dir.exists()
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
         except OSError as e:
             raise TranscribeError(f"Cannot create output dir {out_dir}: {e}") from e
         sources = [(path, SINGLE_TRACK_LABEL)]
+        try:
+            return _transcribe_sources(out_dir, sources, model=model, language=language)
+        except Exception:
+            if created:
+                # only clean up what this run made; rmdir refuses a non-empty dir,
+                # so anything already written is kept
+                with contextlib.suppress(OSError):
+                    out_dir.rmdir()
+            raise
     elif path.is_dir():
         out_dir = path
         sources = []
