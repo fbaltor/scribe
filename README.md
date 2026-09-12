@@ -17,6 +17,7 @@ Built for a CPU-only Linux laptop (PipeWire), but the design is portable.
 | Diarize (optional) | `scribe diarize` | ✅ works (sherpa-onnx, CPU) |
 | Reconcile (optional) | `scribe reconcile` | ✅ works (LLM label merge; Claude Code CLI) |
 | Summarize | `scribe summarize` | ✅ works (Claude Code CLI; provider-agnostic) |
+| Serve (side door) | `scribe serve` | ✅ works (local OpenAI-compatible speech-to-text HTTP server for dictation clients) |
 
 ## Setup (mise)
 
@@ -278,6 +279,30 @@ rule as transcribe:
 - `--provider` / `SCRIBE_SUMMARY_PROVIDER` — backend (default `claude-code`).
 - `--model` / `SCRIBE_SUMMARY_MODEL` — backend model (default: the backend's own).
 - `--prompt` (literal text) / `SCRIBE_SUMMARY_PROMPT` (path to a prompt file).
+
+## Serve (dictation side door)
+
+Not a pipeline stage — a way to lend the transcribe engine to other programs.
+`scribe serve` keeps one faster-whisper model resident and answers
+`POST /v1/audio/transcriptions` (OpenAI Whisper API shape: multipart `file`,
+optional `language`/`prompt`/`response_format`; returns `{"text": ...}`) plus
+`GET /health`. Loopback only (`127.0.0.1:9977`), no auth, stdlib `http.server`
+— adds no dependency.
+
+```bash
+python -m scribe serve                    # model `base`, port 9977
+python -m scribe serve --model small      # accuracy over latency
+SCRIBE_SERVE_MODEL=base SCRIBE_SERVE_PORT=9977 python -m scribe serve
+curl -F file=@clip.wav -F language=auto localhost:9977/v1/audio/transcriptions
+```
+
+Why it exists: push-to-talk dictation tools (voxtype's `[whisper] mode =
+"remote"` on this box) bundle whisper.cpp, which on this CPU took **28 s** for a
+7.5 s clip; the resident CTranslate2 `base` model answers the same clip in
+**1.1 s** (language pinned) / **1.7 s** (auto-detect). `language=auto` or no
+field → per-clip detection (PT/EN mixed works); pinning `en`/`pt` saves ~0.6 s.
+The `model` form field is ignored — one model, chosen at startup. Run it as a
+systemd user unit (`scribe-serve` in the NixOS home config) so it is always warm.
 
 ## Roadmap → "our own bot"
 
