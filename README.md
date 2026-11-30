@@ -18,6 +18,7 @@ Built for a CPU-only Linux laptop (PipeWire), but the design is portable.
 | Reconcile (optional) | `scribe reconcile` | ✅ works (LLM label merge; Claude Code CLI) |
 | Summarize | `scribe summarize` | ✅ works (Claude Code CLI; provider-agnostic) |
 | Serve (side door) | `scribe serve` | ✅ works (local OpenAI-compatible speech-to-text HTTP server for dictation clients) |
+| Dictate (side door) | `scribe dictate --dry-run` | 🚧 slice 1: dry run only (live preview measured, nothing typed yet) |
 
 ## Setup (mise)
 
@@ -303,6 +304,29 @@ Why it exists: push-to-talk dictation tools (voxtype's `[whisper] mode =
 field → per-clip detection (PT/EN mixed works); pinning `en`/`pt` saves ~0.6 s.
 The `model` form field is ignored — one model, chosen at startup. Run it as a
 systemd user unit (`scribe-serve` in the NixOS home config) so it is always warm.
+
+## Dictate (live-preview push-to-talk, in progress)
+
+Goal: hold a key, see a rough preview typed into the focused input while
+speaking, and have it rewritten in place to the final transcript on release
+(like Claude Code's voice input, but system-wide). Spec:
+`~/.claude/plans/2026-11-29-scribe-dictate-live-preview.md`.
+
+Slice 1 is a **dry run**: hold Right Ctrl (read from `/dev/input`, not grabbed;
+needs the `input` group), audio from `pw-record`. Every 0.8 s `tiny` (beam 1)
+re-transcribes the utterance, and the preview grows only by words two passes
+agree on. On release, the clip goes through `scribe serve`'s own transcribe
+path (`base`, beam 5, VAD), so the final text matches `serve` exactly. Rewrite
+ops are logged as counts. Nothing is typed, and no text is logged.
+
+```bash
+python -m scribe dictate --dry-run                      # Right Ctrl, en, tiny -> base
+python -m scribe dictate --dry-run --save-clips recordings/dictate-test   # private audio
+```
+
+Measured on 4 real clips (3–22 s): preview pass 0.37–0.58 s warm (first ~1.8 s),
+final latency 1.0–2.9 s, final text hash-identical to `scribe serve` 4/4. Typing
+(dotool), the keyboard grab and the systemd unit come in later slices.
 
 ## Roadmap → "our own bot"
 

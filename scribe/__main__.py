@@ -7,14 +7,17 @@
   scribe reconcile  [dir]    LLM-merge over-split 'Them N' labels (optional)
   scribe summarize  [dir]    LLM summary of the transcript (default: Claude Code CLI)
   scribe serve               local OpenAI-compatible speech-to-text HTTP server (dictation)
+  scribe dictate --dry-run   push-to-talk with live preview (slice 1: ops logged, nothing typed)
 """
 from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from . import capture as capture_mod
 from . import diarize as diarize_mod
+from . import dictate as dictate_mod
 from . import reconcile as reconcile_mod
 from . import serve as serve_mod
 from . import summarize as summarize_mod
@@ -69,6 +72,17 @@ def cmd_serve(args: argparse.Namespace) -> None:
     try:
         serve_mod.serve(host=args.host, port=args.port, model=args.model)
     except serve_mod.ServeError as e:
+        sys.exit(str(e))
+
+
+def cmd_dictate(args: argparse.Namespace) -> None:
+    try:
+        dictate_mod.dictate(
+            dry_run=args.dry_run, preview_model=args.preview_model,
+            final_model=args.final_model, key=args.key, language=args.language,
+            interval=args.interval, save_clips=args.save_clips,
+        )
+    except dictate_mod.DictateError as e:
         sys.exit(str(e))
 
 
@@ -148,6 +162,30 @@ def main() -> None:
                    help=f"faster-whisper model (default: {serve_mod.DEFAULT_MODEL}; "
                         "env SCRIBE_SERVE_MODEL)")
     v.set_defaults(func=cmd_serve)
+
+    dd = sub.add_parser("dictate",
+                        help="push-to-talk dictation with live preview (slice 1: --dry-run only)")
+    dd.add_argument("--dry-run", action="store_true",
+                    help="log rewrite ops as counts; type nothing (the only mode today)")
+    dd.add_argument("--preview-model", default=None,
+                    help=f"fast preview model (default: {dictate_mod.DEFAULT_PREVIEW_MODEL}; "
+                         "env SCRIBE_DICTATE_PREVIEW_MODEL)")
+    dd.add_argument("--final-model", default=None,
+                    help=f"final model (default: {dictate_mod.DEFAULT_FINAL_MODEL}; "
+                         "env SCRIBE_DICTATE_FINAL_MODEL)")
+    dd.add_argument("--key", default=None,
+                    help=f"hold-to-talk key (default: {dictate_mod.DEFAULT_KEY}; "
+                         f"one of {', '.join(sorted(dictate_mod.KEY_CODES))}; "
+                         "env SCRIBE_DICTATE_KEY)")
+    dd.add_argument("--language", default=None,
+                    help=f"language or 'auto' (default: {dictate_mod.DEFAULT_LANGUAGE}; "
+                         "env SCRIBE_DICTATE_LANGUAGE)")
+    dd.add_argument("--interval", type=float, default=None,
+                    help="seconds between preview passes "
+                         f"(default: {dictate_mod.DEFAULT_INTERVAL}; env SCRIBE_DICTATE_INTERVAL)")
+    dd.add_argument("--save-clips", type=Path, default=None, metavar="DIR",
+                    help="save each clip as WAV (private audio: keep it under a gitignored dir)")
+    dd.set_defaults(func=cmd_dictate)
 
     args = p.parse_args()
     args.func(args)
