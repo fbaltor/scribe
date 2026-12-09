@@ -18,7 +18,7 @@ Built for a CPU-only Linux laptop (PipeWire), but the design is portable.
 | Reconcile (optional) | `scribe reconcile` | ✅ works (LLM label merge; Claude Code CLI) |
 | Summarize | `scribe summarize` | ✅ works (Claude Code CLI; provider-agnostic) |
 | Serve (side door) | `scribe serve` | ✅ works (local OpenAI-compatible speech-to-text HTTP server for dictation clients) |
-| Dictate (side door) | `scribe dictate --dry-run` | 🚧 slice 1: dry run only (live preview measured, nothing typed yet) |
+| Dictate (side door) | `scribe dictate` | 🚧 slice 2: types via dotool on hold-Pause (no grab); manual check pending |
 
 ## Setup (mise)
 
@@ -312,21 +312,81 @@ speaking, and have it rewritten in place to the final transcript on release
 (like Claude Code's voice input, but system-wide). Spec:
 `~/.claude/plans/2026-11-29-scribe-dictate-live-preview.md`.
 
-Slice 1 is a **dry run**: hold Right Ctrl (read from `/dev/input`, not grabbed;
-needs the `input` group), audio from `pw-record`. Every 0.8 s `tiny` (beam 1)
+Hold the trigger (default **Pause**, read from `/dev/input`, not grabbed; needs
+the `input` group), audio from `pw-record`. Every 0.8 s `tiny` (beam 1)
 re-transcribes the utterance, and the preview grows only by words two passes
 agree on. On release, the clip goes through `scribe serve`'s own transcribe
-path (`base`, beam 5, VAD), so the final text matches `serve` exactly. Rewrite
-ops are logged as counts. Nothing is typed, and no text is logged.
+path (`base`, beam 5, VAD), so the final text matches `serve` exactly, and the
+preview is rewritten into it (minimal backspace-and-type diff). No text is ever
+logged — counts and a 12-char digest only.
+
+Slice 2 types through one long-lived `dotool` (on `PATH` or
+`SCRIBE_DICTATE_DOTOOL`; needs the `uinput` group), in short chunks (text ≤8
+chars, about a word; backspaces ≤4) with dotool's timing pinned, waiting each
+chunk's estimated typing time before the next.
+
+Typing mode refuses to start unless:
+
+- the dotool keymap is named and supported: `DOTOOL_XKB_LAYOUT=us`, optionally
+  with `DOTOOL_XKB_VARIANT=intl` (`XKB_DEFAULT_*` also work). It must match the
+  desktop layout (`us+intl` here), or apostrophes and accents drift. Other
+  layouts are refused, not guessed;
+- voxtype is not active (`systemctl --user is-active voxtype`; one typist). If
+  systemctl is missing, it logs a warning and continues;
+- dotool survives its startup. If it dies (no `uinput` access, bad keymap), its
+  own message is shown and scribe exits.
+
+Guards while typing, because nothing is grabbed yet:
+
+- the trigger must not be a modifier;
+- before every chunk, output waits while Ctrl/Shift/Alt/Super is held — no
+  timeout; the wait ends early only on taint, on release (previews) or on exit.
+  If the key state cannot be read, the utterance is tainted (fail closed);
+- any other key pressed or auto-repeating, from press until the final rewrite
+  has finished typing, **taints** the utterance: no more edits, text left as
+  typed so far (log `tainted=1`). A modifier pressed while a chunk is typing,
+  or still down when it ends, taints too;
+- text is checked against what the keymap can type (printable ASCII; plus
+  common accented Latin letters and curly quotes `‘ ’ “ ”` on `us+intl`).
+  Before the check, typed text is folded: en/em dash `– —` → `-`, ellipsis
+  `…` → `...` (both keymaps; logs and the digest keep the original). An
+  untypable *preview* is skipped; an untypable *final* taints instead of
+  being sent;
+- Caps Lock on (LED read from the keyboard) taints before anything is typed:
+  it would invert the case of every letter, and switching it off is itself a
+  key press that taints;
+- dotool's stderr is shown verbatim only until the first `type` command; after
+  that it is only counted (`dotool warning (n)`), and an "impossible
+  character" warning taints;
+- on exit (Ctrl-C) the active utterance is tainted (no final rewrite), capture
+  is stopped, and workers are joined before dotool is closed.
+
+Known limits until the slice-3 grab:
+
+- **In-flight chunks.** A chunk already handed to dotool cannot be recalled.
+  Up to 8 characters per in-flight chunk (up to 16 key presses with dead-key
+  accents, ≈0.1–0.2 s) or 4 backspaces can still land after a key press, taint
+  or release, including into a window you just switched to by keyboard. dotool
+  has no delivery acknowledgement, so if dotool stalls, queued chunks can still
+  land after a key press. Taint stops everything not yet handed to dotool.
+  Slice 3 (grab) removes this. Accepted by the owner for slice 2
+  (2026-12-09), as is the dash/ellipsis folding above.
+- **Mouse focus changes are not detected.** Don't click elsewhere while
+  dictating.
+- **Only keyboards that have the trigger key are watched.** Keys and modifiers
+  on a second keyboard without Pause neither taint nor hold the gate.
 
 ```bash
-python -m scribe dictate --dry-run                      # Right Ctrl, en, tiny -> base
+DOTOOL_XKB_LAYOUT=us DOTOOL_XKB_VARIANT=intl \
+  nix shell nixpkgs#dotool -c python -m scribe dictate        # hold Pause, en, tiny -> base
+python -m scribe dictate --dry-run                             # log ops as counts, type nothing
 python -m scribe dictate --dry-run --save-clips recordings/dictate-test   # private audio
 ```
 
-Measured on 4 real clips (3–22 s): preview pass 0.37–0.58 s warm (first ~1.8 s),
-final latency 1.0–2.9 s, final text hash-identical to `scribe serve` 4/4. Typing
-(dotool), the keyboard grab and the systemd unit come in later slices.
+Slice 1 measured on 4 real clips (3–22 s): preview pass 0.37–0.58 s warm (first
+~1.8 s; now warmed at load), final latency 1.0–2.9 s, final text hash-identical
+to `scribe serve` 4/4. The keyboard grab (Right Ctrl) and the systemd unit come
+in later slices.
 
 ## Roadmap → "our own bot"
 

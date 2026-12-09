@@ -7,7 +7,7 @@
   scribe reconcile  [dir]    LLM-merge over-split 'Them N' labels (optional)
   scribe summarize  [dir]    LLM summary of the transcript (default: Claude Code CLI)
   scribe serve               local OpenAI-compatible speech-to-text HTTP server (dictation)
-  scribe dictate --dry-run   push-to-talk with live preview (slice 1: ops logged, nothing typed)
+  scribe dictate             push-to-talk with live preview typed via dotool (hold Pause)
 """
 from __future__ import annotations
 
@@ -164,9 +164,9 @@ def main() -> None:
     v.set_defaults(func=cmd_serve)
 
     dd = sub.add_parser("dictate",
-                        help="push-to-talk dictation with live preview (slice 1: --dry-run only)")
+                        help="push-to-talk dictation with live preview, typed via dotool")
     dd.add_argument("--dry-run", action="store_true",
-                    help="log rewrite ops as counts; type nothing (the only mode today)")
+                    help="log rewrite ops as counts; type nothing")
     dd.add_argument("--preview-model", default=None,
                     help=f"fast preview model (default: {dictate_mod.DEFAULT_PREVIEW_MODEL}; "
                          "env SCRIBE_DICTATE_PREVIEW_MODEL)")
