@@ -57,7 +57,7 @@ MIN_SPEECH_RMS = 0.005           # full-scale RMS below this = silence (skip the
 
 # Linux input-event-codes.h
 EV_KEY = 1
-KEY_CODES = {"RIGHTCTRL": 97, "PAUSE": 119, "SCROLLLOCK": 70, "F13": 183}
+KEY_CODES = {"RIGHTCTRL": 97, "PAUSE": 119, "SCROLLLOCK": 70, "F8": 66, "F13": 183}
 # Ctrl, Shift, Alt, Meta (left/right): held ones would turn typed text into shortcuts
 MODIFIER_CODES = frozenset({29, 97, 42, 54, 56, 100, 125, 126})
 KEY_MAX = 0x2FF

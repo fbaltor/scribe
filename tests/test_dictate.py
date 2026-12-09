@@ -84,6 +84,11 @@ class Resolvers(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(d._resolve_key(None), 119)
 
+    def test_f8_is_a_trigger(self):
+        # F8 is a real, holdable key on the XPS (with Fn-lock); Fn+B Pause is a
+        # firmware pulse (down/up 0.3 ms apart) and cannot be held.
+        self.assertEqual(d._resolve_key("F8"), 66)
+
     def test_empty_env_counts_as_unset(self):
         env = {"SCRIBE_DICTATE_KEY": "", "SCRIBE_DICTATE_INTERVAL": "",
                "SCRIBE_DICTATE_LANGUAGE": "", "SCRIBE_DICTATE_PREVIEW_MODEL": ""}
