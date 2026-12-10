@@ -1,6 +1,7 @@
 """Tests for scribe.dictate -- stdlib unittest, engines and devices mocked at the seams."""
 from __future__ import annotations
 
+import hashlib
 import io
 import os
 import struct
@@ -37,6 +38,471 @@ class RewriteOps(unittest.TestCase):
         for shown, target in [("", "x"), ("ab", "zzzz"), ("çã", ""), ("same", "same")]:
             back, _ = d.rewrite_ops(shown, target)
             self.assertLessEqual(back, len(shown))
+
+
+class RevisePreview(unittest.TestCase):
+    """tune-2: live rewrite (spec amendment 2026-12-09) -- latest pass, holdback 1."""
+
+    def test_latest_pass_minus_last_word(self):
+        self.assertEqual(d.revise_preview("", "", "we go to the"), "we go to")
+        self.assertEqual(d.revise_preview("", "", "hello"), "")
+        self.assertEqual(d.revise_preview("", "", ""), "")
+
+    def test_appends_at_once(self):
+        self.assertEqual(d.revise_preview("we go", "we go to", "we go to the shop"),
+                         "we go to the")
+
+    def test_confirmed_revision_rewrites_shown_words(self):
+        # two passes agree on the new reading of a shown word: rewrite it
+        self.assertEqual(d.revise_preview("we go to", "we went to the x", "we went to the shop"),
+                         "we went to the")
+
+    def test_session_rewrites_the_differing_suffix(self):
+        ops: list = []
+        hyps = iter(["we go to the", "we went to the shop", "we went to the shop now"])
+        s = d.Session(lambda _p: next(hyps), lambda _p: "", lambda b, t: ops.append((b, t)) or True,
+                      60, policy=d.revise_preview)
+        s.stats = {"previews": 0, "skipped": 0, "max_pass": 0.0, "dropped": 0}
+        s.feed(SPEECH * 3)
+        s.tick()                      # shows "we go to"
+        s.tick()                      # unconfirmed revision: append-free hold
+        s.tick()                      # confirmed: rewrite "go to" -> "went to the shop"
+        self.assertEqual(s.shown, "we went to the shop")
+        self.assertEqual(sum(b for b, _t in ops), len("go to"))
+
+    def test_backspaces_never_exceed_typed_under_revision(self):
+        import random
+        rng = random.Random(7)
+        vocab = ["a", "bb", "ccc", "\u00e7\u00e3o", "dd", "e"]
+        for _ in range(200):
+            ops: list = []
+            hyps = [" ".join(rng.choice(vocab) for _ in range(rng.randint(0, 8)))
+                    for _ in range(12)]
+            s = d.Session(lambda _p: "", lambda _p: "",
+                          lambda b, t, o=ops: o.append((b, t)) or True,
+                          60, policy=d.revise_preview)
+            prev = ""
+            for h in hyps[:-1]:          # the tick's policy + rewrite path, minus audio
+                s._apply(d.revise_preview(s.shown, prev, h), preview=True)
+                prev = h
+            s._apply(hyps[-1])           # final rewrite
+            back = typed = 0
+            for b, t in ops:             # running totals: never erase more than typed
+                back += b
+                typed += len(t)
+                self.assertLessEqual(back, typed)
+            self.assertEqual(s.shown, hyps[-1])
+
+    def test_taint_still_stops_all_edits(self):
+        ops: list = []
+        hyps = iter(["one two three", "one too three four"] * 3)
+        s = d.Session(lambda _p: next(hyps), lambda _p: "One two.",
+                      lambda b, t: ops.append((b, t)) or True, 60, policy=d.revise_preview)
+        s.stats = {"previews": 0, "skipped": 0, "max_pass": 0.0, "dropped": 0}
+        s.feed(SPEECH)
+        s.tick()
+        n = len(ops)
+        s.taint()
+        s.tick()
+        s.stop()
+        self.assertEqual(len(ops), n)
+
+
+class ReviseAlignment(unittest.TestCase):
+    """tune-fix-1 T2 + lows: the frozen head is spliced by content, never by index."""
+
+    def test_window_constant(self):
+        self.assertEqual((d.REVISE_WINDOW, d.PREVIEW_HOLDBACK), (3, 1))
+
+    def test_frozen_head_kept_when_the_pass_rewords_it(self):
+        # > 3 shown words: the first ones are frozen even if the pass rewords them
+        self.assertEqual(d.revise_preview("a b c d e", "", "X Y c d e f g"),
+                         "a b c d e f")
+
+    def test_inserted_word_before_the_head_is_not_duplicated(self):
+        # opus F1: positional splice gave 'a b b c d e'
+        self.assertEqual(d.revise_preview("a b c d e", "", "x a b c d e f"), "a b c d e")
+
+    def test_merged_words_in_the_head_do_not_drop_a_word(self):
+        # opus F1: positional splice gave 'all right so go now and' ("we" dropped)
+        self.assertEqual(d.revise_preview("all right so we go now", "",
+                                          "alright so we go now and then"),
+                         "all right so we go now and")
+
+    def test_codex_insertion_case(self):
+        out = d.revise_preview("one two three four five six", "",
+                               "new one two three four five six seven eight")
+        self.assertEqual(out, "one two three four five six seven")
+
+    def test_no_anchor_keeps_shown(self):
+        self.assertEqual(d.revise_preview("a b c d e f", "", "p q r s t u v w"),
+                         "a b c d e f")
+
+    def test_two_unanchored_passes_resync_the_whole_preview(self):
+        # the re-measure after T2 froze clips whose opening words tiny re-worded
+        # (both anchors missed on every pass): a confirmed disagreement re-syncs
+        self.assertEqual(d.revise_preview("a b c d e", "p q r s t u v", "p q r s t u v w"),
+                         "p q r s t u v")
+        # ...but never shrinks the preview
+        self.assertEqual(d.revise_preview("a b c d e f g", "p q r", "p q r s"),
+                         "a b c d e f g")
+        # ...and only near the start: a re-sync erasing more than RESYNC_MAX_CHARS
+        # would cost seconds of typing mid-speech (replay: ~5 s, no previews meanwhile)
+        self.assertEqual(d.RESYNC_MAX_CHARS, 40)
+        long_shown = " ".join(["word"] * 12)                # 59 chars, all erased
+        new = " ".join(["other"] * 14)
+        self.assertEqual(d.revise_preview(long_shown, new, new + " x"), long_shown)
+
+    def test_far_anchor_is_rejected(self):
+        # review round 2, R2-A (opus): a unique "we" at the start anchored a merge
+        # ("we will" -> "well") 7 words early and duplicated a whole run
+        shown = "we can go there now and then we will see it"
+        out = d.revise_preview(shown, "", "we can go there now and then well see it clearly today")
+        w = out.split()
+        trigrams = [tuple(w[i:i + 3]) for i in range(len(w) - 2)]
+        self.assertEqual(len(trigrams), len(set(trigrams)), out)   # no duplicated run
+        self.assertLessEqual(len(w), len(shown.split()) + 2)
+        self.assertTrue(out.startswith("we can go there now and then"))
+
+    def test_window_anchor_inside_the_window(self):
+        # the frozen end and the window's first word are both reworded: the window's
+        # later words still anchor the join
+        self.assertEqual(d.revise_preview("one two three four five six seven eight", "",
+                                          "one two three four fiver sics seven eight nine ten"),
+                         "one two three four five sics seven eight nine")
+
+    def test_slid_pass_needs_a_multi_word_anchor(self):
+        # past 29 s the expected position is unknown: one shared word is not enough
+        shown = " ".join(f"w{i}" for i in range(60))
+        hyp = " ".join([f"w{i}" for i in range(40, 55)] + ["X", "w56", "q", "r", "s", "t"])
+        self.assertEqual(d.revise_preview(shown, "", hyp, slid=True), shown)   # slid (N1)
+
+    def test_slide_detected_from_audio_keeps_growing(self):
+        # review round 3, N1 (glm minimal repro): just past 29 s the pass is about as
+        # long as the frozen head, so a word-count test missed the slide and the
+        # distance bound froze the preview
+        shown = " ".join(f"w{i}" for i in range(57))
+        hyp = " ".join(f"w{i}" for i in range(4, 60))
+        self.assertEqual(d.revise_preview(shown, "", hyp, slid=True),
+                         " ".join(f"w{i}" for i in range(59)))
+        # without the audio signal the R2-A bound still refuses the far join
+        self.assertEqual(d.revise_preview(shown, "", hyp), shown)
+
+    def test_slid_far_anchor_still_rejected(self):
+        # contract change (tune-fix-4, M1): a pass bringing > PREVIEW_MAX_NEW_WORDS new
+        # words after a slide is no longer refused -- its unique 3-word frozen-head
+        # anchor joins it (this used to freeze the preview until release)
+        shown = " ".join(f"w{i}" for i in range(60))
+        hyp = " ".join([f"w{i}" for i in range(40, 57)] + [f"n{i}" for i in range(16)])
+        self.assertEqual(d.revise_preview(shown, "", hyp, slid=True),
+                         " ".join([f"w{i}" for i in range(57)] + [f"n{i}" for i in range(15)]))
+        self.assertEqual(d.PREVIEW_MAX_NEW_WORDS, 10)
+
+    def test_slid_retry_refuses_an_ambiguous_anchor(self):
+        # R2-A protection in the M1 retry: a frozen-head phrase that occurs twice in
+        # the pass (or earlier in the head) cannot anchor a far join
+        frozen = [f"w{i}" for i in range(54)] + ["and", "then", "we"]
+        shown = " ".join(frozen + ["x", "y", "z"])
+        hyp = " ".join(["and", "then", "we"] + [f"n{i}" for i in range(14)]
+                       + ["and", "then", "we"] + [f"m{i}" for i in range(16)])
+        self.assertEqual(d.revise_preview(shown, "", hyp, slid=True), shown)
+
+    def test_m1_big_gaps_after_a_slide_keep_growing(self):
+        # review round 4, M1 (opus): 12 new words per pass after a slide froze at 57
+        spoken = 57
+        shown = " ".join(f"w{i}" for i in range(spoken))
+        prev = ""
+        for _ in range(4):
+            spoken += 12
+            hyp = " ".join(f"w{i}" for i in range(spoken - 58, spoken))
+            shown = d.revise_preview(shown, prev, hyp, slid=True)
+            prev = hyp
+        self.assertEqual(len(shown.split()), spoken - 1)
+
+    def test_r2a_cases_hold_when_slid(self):
+        shown = "we can go there now and then we will see it"
+        out = d.revise_preview(shown, "", "we can go there now and then well see it clearly today",
+                               slid=True)
+        w = out.split()
+        self.assertEqual(len(set(zip(w, w[1:], w[2:]))), len(w) - 2, out)
+
+    def test_anchor_distance_bound(self):
+        # a hit farther than REVISE_WINDOW from the expected position is no anchor
+        self.assertIsNone(d._find_anchor(["x", "a", "b", "c", "d", "e", "f", "g", "h"],
+                                         ["a"], expected=8, at_end=True))
+        self.assertEqual(d._find_anchor(["x", "a", "b", "c", "d", "e", "f", "g", "h"],
+                                        ["f"], expected=8, at_end=True), 7)
+
+    def test_empty_or_short_pass_never_erases(self):
+        for shown, hyp in [("a b c", ""), ("a b c", "x"), ("a b c d", "x y"),
+                           ("a b c d e", "a b x")]:
+            self.assertEqual(d.revise_preview(shown, "", hyp), shown, (shown, hyp))
+
+    def test_window_slide_past_29s_keeps_growing(self):
+        # fable F5: after the window slides, the pass starts k words later
+        shown = " ".join(f"w{i}" for i in range(60))
+        hyp = " ".join(f"w{i}" for i in range(20, 65))
+        # contract change (N1): the slide is signalled from the audio, not inferred
+        # from word counts
+        self.assertEqual(d.revise_preview(shown, "", hyp, slid=True),
+                         " ".join(f"w{i}" for i in range(64)))
+
+    def test_repeated_anchor_word_picks_the_expected_position(self):
+        # single-word anchors are only used when unique
+        self.assertEqual(d.revise_preview("so we so we go", "", "and so we so we go on"),
+                         "so we so we go")
+
+
+class LongUtterance(unittest.TestCase):
+    """N1 at Session level (glm probe): steady speech past the 29 s window."""
+
+    def test_preview_keeps_growing_past_29s(self):
+        rate, step = 2.0, 1.4                      # words/s, seconds of audio per tick
+        fed = {"b": 0}
+
+        def preview(window):
+            end_s = fed["b"] / d.BYTES_PER_SEC
+            start_s = end_s - len(window) / d.BYTES_PER_SEC
+            return " ".join(f"w{i}" for i in range(int(start_s * rate), int(end_s * rate)))
+
+        s = d.Session(preview, lambda _p: "", lambda b, t: True, 60)
+        s.stats = {"previews": 0, "skipped": 0, "max_pass": 0.0, "dropped": 0}
+        chunk = struct.pack("<h", 8000) * int(step * d.RATE)
+        shown_at: dict = {}
+        t = 0.0
+        while t < 45.0:
+            s.feed(chunk)
+            fed["b"] += len(chunk)
+            t += step
+            s.tick()
+            shown_at[round(t, 1)] = len(s.shown.split())
+        after_31 = [n for tt, n in shown_at.items() if tt > 31]
+        self.assertGreater(after_31[-1], after_31[0] + 15)       # still growing
+        self.assertGreaterEqual(after_31[-1], int(44 * rate) - 4)
+
+
+class AudioDuringPass(unittest.TestCase):
+    """H1 (review round 4): live, the capture thread feeds audio while the preview
+    engine runs; the slide flag must come from the snapshot the window was cut from."""
+
+    def _run(self, until_s, rate=2.0, step=1.4, during=0.6, stall_at=None, stall_s=0.0):
+        """Steady speech; each pass feeds `during` s of audio while it runs."""
+        chunk = struct.pack("<h", 8000)
+        fed = {"b": 0}
+        s: d.Session
+
+        def feed(seconds):
+            n = int(seconds * d.RATE)
+            s.feed(chunk * n)
+            fed["b"] += n * 2
+
+        def preview(window):
+            end_s = fed["b"] / d.BYTES_PER_SEC
+            start_s = end_s - len(window) / d.BYTES_PER_SEC
+            # hashed words: "w100 w101 ..." compresses past the runaway ratio at length
+            text = " ".join(hashlib.md5(str(i).encode()).hexdigest()[:6]
+                            for i in range(int(start_s * rate), int(end_s * rate)))
+            feed(during)                       # capture keeps running during inference
+            return text
+
+        s = d.Session(preview, lambda _p: "", lambda b, t: True, 60)
+        s.stats = {"previews": 0, "skipped": 0, "max_pass": 0.0, "dropped": 0}
+        shown_at: list = []
+        while fed["b"] / d.BYTES_PER_SEC < until_s:
+            gap = step - during
+            if stall_at is not None and abs(fed["b"] / d.BYTES_PER_SEC - stall_at) < step / 2:
+                gap += stall_s                 # one slow tick (load, long typing)
+            feed(gap)
+            s.tick()
+            shown_at.append((fed["b"] / d.BYTES_PER_SEC, len(s.shown.split())))
+        return shown_at
+
+    def test_below_29s_the_preview_grows(self):
+        shown_at = self._run(20.0)
+        self.assertGreaterEqual(shown_at[-1][1], int(18 * 2.0))
+
+    def test_above_29s_the_preview_keeps_growing(self):
+        shown_at = self._run(45.0)
+        after = [n for t, n in shown_at if t > 31]
+        self.assertGreater(after[-1], after[0] + 15)
+        self.assertGreaterEqual(after[-1], int(43 * 2.0))
+
+    def test_a_stall_after_the_slide_does_not_freeze(self):
+        # review round 4, M1 (fable): one ~4 s stall at 33 s froze it until release
+        shown_at = self._run(48.0, rate=3.0, stall_at=33.0, stall_s=4.0)
+        after = [n for t, n in shown_at if t > 40]
+        self.assertGreater(after[-1], after[0] + 10)
+
+
+class UntypablePreviewWords(unittest.TestCase):
+    """tune-fix-1 (opus F6): one untypable word no longer freezes the preview."""
+
+    def test_untypable_word_hidden_rest_shown(self):
+        logs: list = []
+        s = d.Session(lambda _p: "", lambda _p: "", lambda b, t: True, 60, log=logs.append,
+                      typable=d.typable_chars("us"))
+        s._apply("we went to the caf\u00e9 and sat", preview=True)
+        self.assertEqual(s.shown, "we went to the and sat")
+        self.assertFalse(s.tainted)
+        self.assertTrue(any("untypable" in m for m in logs))
+        self.assertFalse(any("caf" in m for m in logs))
+
+
+class NoSpeechSkip(unittest.TestCase):
+    """tune-fix-1 (opus F5): faster-whisper's no-speech skip is reapplied by hand,
+    because log_prob_threshold=None (no low-logprob fallback) would change it."""
+
+    def test_preview_drops_no_speech_segments_like_faster_whisper(self):
+        import sys
+
+        class Seg:
+            def __init__(self, text, nsp, lp):
+                self.text, self.no_speech_prob, self.avg_logprob = text, nsp, lp
+
+        calls: list = []
+
+        class Model:
+            def transcribe(self, *_a, **kw):
+                calls.append(kw)
+                return iter([Seg(" keep ", 0.1, -0.3), Seg(" silence ", 0.9, -1.5),
+                             Seg(" confident ", 0.9, -0.5), Seg(" edge ", 0.61, -1.0)]), None
+
+        with mock.patch.dict(sys.modules, {"numpy": mock.MagicMock()}), \
+                mock.patch("scribe.transcribe._load_model", return_value=Model()):
+            run = d._preview_engine("tiny", "en")
+            out = run(b"\0\0" * 10)
+        self.assertEqual(out, "keep confident")
+        kw = calls[-1]
+        self.assertIsNone(kw["no_speech_threshold"])
+        self.assertIsNone(kw["log_prob_threshold"])
+        self.assertEqual((d.NO_SPEECH_THRESHOLD, d.LOG_PROB_THRESHOLD), (0.6, -1.0))
+
+
+class TickRunawayWindow(unittest.TestCase):
+    """The runaway rate is measured against the window's own length."""
+
+    def test_rate_uses_window_seconds(self):
+        import hashlib
+        hyp = " ".join(hashlib.sha256(bytes([i])).hexdigest()[:6] for i in range(50))
+        self.assertLess(d.compression_ratio(hyp), d.MAX_COMPRESSION_RATIO)  # rate, not ratio
+        s = d.Session(lambda _p: hyp, lambda _p: "", lambda b, t: True, 60)
+        s.stats = {"previews": 0, "skipped": 0, "max_pass": 0.0, "dropped": 0}
+        s.feed(SPEECH * 5)                                  # 10 s: 5 words/s
+        s.tick()
+        self.assertEqual(s.stats["dropped"], 1)
+
+
+class CliWiring(unittest.TestCase):
+    """--preview-mode reaches dictate(); dictate() hands the policy on."""
+
+    def test_cmd_dictate_passes_modes(self):
+        import argparse
+
+        from scribe import __main__ as m
+        args = argparse.Namespace(dry_run=True, preview_model=None, final_model=None, key=None,
+                                  language=None, interval=None, save_clips=None,
+                                  preview_mode="calm")
+        with mock.patch.object(m.dictate_mod, "dictate") as dic:
+            m.cmd_dictate(args)
+        self.assertEqual(dic.call_args.kwargs["preview_mode"], "calm")
+
+    def test_dictate_hands_the_policy_to_sessions(self):
+        holder: dict = {}
+        run_dictate(lambda down, up, other: (down(), up()), lambda _p: "Final.",
+                    holder=holder, preview_mode="calm")
+        self.assertIs(holder["session_cls"].call_args.kwargs["policy"], d.next_preview)
+
+
+class RunawayGuard(unittest.TestCase):
+    """tune-2: a pass with more than MAX_PREVIEW_WPS words per second is dropped."""
+
+    def test_is_runaway(self):
+        self.assertEqual(d.MAX_PREVIEW_WPS, 4.5)
+        self.assertTrue(d.is_runaway("w " * 10, 2.0))      # 5 words/s
+        self.assertFalse(d.is_runaway("w " * 9, 2.0))      # 4.5 words/s
+        self.assertFalse(d.is_runaway("", 0.0))
+
+    def test_repetition_loop_under_the_rate_limit_is_runaway(self):
+        # clip B (tune-2): an 85-word loop in 21 s (4.05 words/s) had zlib ratio 5.75;
+        # normal passes stayed <= 1.62
+        loop = "and then we went to the place " * 12            # 84 words
+        self.assertFalse(len(loop.split()) > d.MAX_PREVIEW_WPS * 21.0)
+        self.assertGreater(d.compression_ratio(loop), d.MAX_COMPRESSION_RATIO)
+        self.assertTrue(d.is_runaway(loop, 21.0))
+        self.assertEqual(d.MAX_COMPRESSION_RATIO, 2.4)
+        speech = ("so the idea is to test whether the preview keeps up while I talk about "
+                  "several different things in one long sentence")
+        self.assertLess(d.compression_ratio(speech), d.MAX_COMPRESSION_RATIO)
+        self.assertFalse(d.is_runaway(speech, 8.0))
+        self.assertEqual(d.compression_ratio(""), 0.0)
+
+    def test_known_false_positive_genuine_repetition(self):
+        # stated trade-off (fable F6): emphatic repetition reads as a loop and the
+        # pass is dropped; the preview waits for a longer pass, the final is unaffected
+        self.assertTrue(d.is_runaway("very " * 10 + "good", 10.0))
+        self.assertFalse(d.is_runaway(" ".join(str(i) for i in range(1, 21)), 10.0))
+
+    def test_runaway_pass_dropped_without_output(self):
+        ops: list = []
+        logs: list = []
+        hyps = iter(["ok then", "loop " * 40])
+        s = d.Session(lambda _p: next(hyps), lambda _p: "", lambda b, t: ops.append((b, t)) or True,
+                      60, log=logs.append, policy=d.revise_preview)
+        s.stats = {"previews": 0, "skipped": 0, "max_pass": 0.0, "dropped": 0}
+        s.feed(SPEECH)                 # 2 s window: 40 words is runaway
+        s.tick()
+        shown = s.shown
+        s.tick()
+        self.assertEqual(s.shown, shown)
+        self.assertEqual(s.stats["dropped"], 1)
+        self.assertEqual(s._prev_hyp, "ok then")          # dropped pass not remembered
+        self.assertTrue(any("runaway" in m for m in logs))
+        self.assertFalse(any("loop" in m for m in logs))
+
+
+class PreviewDecode(unittest.TestCase):
+    """tune-2: preview passes decode at temperature 0; the one fallback (0.5) is
+    triggered only by the repetition signal, never by low log-probability."""
+
+    def test_temperature_zero_with_loop_only_fallback(self):
+        import sys
+        calls: list = []
+
+        class Model:
+            def transcribe(self, *_a, **kw):
+                calls.append(kw)
+                return iter([]), None
+
+        fake_np = mock.MagicMock()
+        with mock.patch.dict(sys.modules, {"numpy": fake_np}), \
+                mock.patch("scribe.transcribe._load_model", return_value=Model()):
+            run = d._preview_engine("tiny", "en")
+            run(b"\0\0" * 10)
+        warm, *passes = calls
+        self.assertEqual(warm.get("temperature"), 0.0)
+        self.assertTrue(passes)
+        for kw in passes:
+            self.assertEqual(list(kw["temperature"]), [0.0, 0.5])
+            self.assertIn("log_prob_threshold", kw)
+            self.assertIsNone(kw["log_prob_threshold"])
+
+
+class PreviewMode(unittest.TestCase):
+    def test_resolver(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertIs(d._resolve_preview_mode(None), d.revise_preview)
+            self.assertIs(d._resolve_preview_mode("calm"), d.next_preview)
+        with mock.patch.dict(os.environ, {"SCRIBE_DICTATE_PREVIEW_MODE": "calm"}):
+            self.assertIs(d._resolve_preview_mode(None), d.next_preview)
+            self.assertIs(d._resolve_preview_mode("revise"), d.revise_preview)
+        with mock.patch.dict(os.environ, {"SCRIBE_DICTATE_PREVIEW_MODE": ""}):
+            self.assertIs(d._resolve_preview_mode(None), d.revise_preview)
+        with self.assertRaises(d.DictateError):
+            d._resolve_preview_mode("wild")
+
+    def test_session_default_is_revise(self):
+        s = d.Session(lambda _p: "", lambda _p: "", lambda b, t: True, 60)
+        self.assertIs(s._policy, d.revise_preview)
 
 
 class CalmPreview(unittest.TestCase):
@@ -154,7 +620,9 @@ class Devices(unittest.TestCase):
 class SessionFlow(unittest.TestCase):
     def _session(self, preview, final=lambda pcm: "final text"):
         ops: list[tuple[int, str]] = []
-        s = d.Session(preview, final, lambda b, t: ops.append((b, t)) or True, interval=60)
+        # calm pinned: the default became revise in tune-2 (these tests are calm's)
+        s = d.Session(preview, final, lambda b, t: ops.append((b, t)) or True, interval=60,
+                      policy=d.next_preview)
         s.stats = {"previews": 0, "skipped": 0, "max_pass": 0.0}
         return s, ops
 
@@ -476,7 +944,7 @@ class Gate(unittest.TestCase):
 
         ops: list = []
         s = d.Session(lambda _p: "preview", lambda _p: "", lambda b, t: ops.append((b, t)) or True,
-                      0.001, gate=gate)
+                      0.001, gate=gate, policy=d.next_preview)   # calm pinned (tune-2)
         s.feed(SPEECH)
         s._prev_hyp = "preview"
         s.start()
@@ -891,7 +1359,9 @@ class PreviewUntypable(unittest.TestCase):
         s = d.Session(lambda _p: "", lambda _p: "café", lambda b, t: ops.append((b, t)) or True,
                       60, typable=d.typable_chars("us"))
         s._apply("caf\u00e9 x", preview=True)
-        self.assertEqual((ops, s.tainted, s.shown), ([], False, ""))
+        # contract change (tune-fix-1, opus F6): the untypable word is hidden, the
+        # rest of the preview still shows (it used to skip the whole preview)
+        self.assertEqual((ops, s.tainted, s.shown), ([(0, "x")], False, "x"))
         s._apply("cafe")
         self.assertEqual(s.shown, "cafe")
 
@@ -1157,7 +1627,7 @@ TYPING_ENV = {"DOTOOL_XKB_LAYOUT": "us", "DOTOOL_XKB_VARIANT": "intl"}
 
 def run_dictate(script, final, dry_run=False, send=None, recorder=None, holder=None,
                 env=None, voxtype: bool | None = False, join_final=True, preview=None,
-                on_close=None, kb_setup=None):
+                on_close=None, kb_setup=None, preview_mode=None):
     """dictate() with every seam mocked; ``script(down, up, other)`` drives the keys.
 
     ``holder["typer_cls"]`` is the Typer class mock, set before the script runs.
@@ -1191,13 +1661,15 @@ def run_dictate(script, final, dry_run=False, send=None, recorder=None, holder=N
             mock.patch.object(d, "_preview_engine",
                               return_value=preview or (lambda pcm: "")), \
             mock.patch.object(d, "_final_engine", return_value=final), \
+            mock.patch.object(d, "Session", wraps=d.Session) as session_cls, \
             mock.patch.object(d, "Recorder", recorder or FakeRecorder), \
             mock.patch.object(d, "_voxtype_active", return_value=voxtype), \
             mock.patch.dict(os.environ, TYPING_ENV if env is None else env, clear=True), \
             mock.patch.object(d, "_log", logs.append):
         if holder is not None:
             holder["typer_cls"] = typer_cls
-        d.dictate(dry_run=dry_run, interval=60)
+            holder["session_cls"] = session_cls
+        d.dictate(dry_run=dry_run, interval=60, preview_mode=preview_mode)
     return typer, typer_cls, logs
 
 

@@ -81,6 +81,7 @@ def cmd_dictate(args: argparse.Namespace) -> None:
             dry_run=args.dry_run, preview_model=args.preview_model,
             final_model=args.final_model, key=args.key, language=args.language,
             interval=args.interval, save_clips=args.save_clips,
+            preview_mode=args.preview_mode,
         )
     except dictate_mod.DictateError as e:
         sys.exit(str(e))
@@ -183,6 +184,10 @@ def main() -> None:
     dd.add_argument("--interval", type=float, default=None,
                     help="seconds between preview passes "
                          f"(default: {dictate_mod.DEFAULT_INTERVAL}; env SCRIBE_DICTATE_INTERVAL)")
+    dd.add_argument("--preview-mode", default=None, choices=sorted(dictate_mod.PREVIEW_MODES),
+                    help=f"revise: live rewrite of the last {dictate_mod.REVISE_WINDOW} words "
+                         "(default); calm: grow only by words two passes agree on "
+                         "(env SCRIBE_DICTATE_PREVIEW_MODE)")
     dd.add_argument("--save-clips", type=Path, default=None, metavar="DIR",
                     help="save each clip as WAV (private audio: keep it under a gitignored dir)")
     dd.set_defaults(func=cmd_dictate)

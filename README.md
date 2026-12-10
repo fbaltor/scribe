@@ -313,9 +313,32 @@ speaking, and have it rewritten in place to the final transcript on release
 `~/.claude/plans/2026-11-29-scribe-dictate-live-preview.md`.
 
 Hold the trigger (default **Pause**, read from `/dev/input`, not grabbed; needs
-the `input` group), audio from `pw-record`. Every 0.8 s `tiny` (beam 1)
-re-transcribes the utterance, and the preview grows only by words two passes
-agree on. On release, the clip goes through `scribe serve`'s own transcribe
+the `input` group), audio from `pw-record`. Every 0.8 s `tiny` (beam 1) re-
+transcribes the utterance at temperature 0; it re-decodes once at 0.5 only when
+the text looks like a repetition loop (Whisper's compression-ratio check). The
+preview is **rewritten live**: it shows the latest pass minus its last word,
+and the last 3 shown words may change as later passes revise them (older words
+wait for the final; new words are joined to them by content, within 3 words
+of where they are expected, so a pass that inserts or merges words does not
+duplicate or drop a run). A pass that is empty, shorter than what is shown, or
+has no such anchor changes nothing -- except that two passes in a row without an
+anchor re-sync the opening words when that erases at most 40 characters. A pass with more than 4.5 words
+per second of audio, or a zlib compression ratio above 2.4, is a repetition
+loop and is dropped -- this also drops genuinely repetitive speech ("no no no
+…") until the pass grows past it; the final is unaffected. Words the keymap
+cannot type are hidden from the preview (the final still decides). Past 29 s
+the preview decodes only the last 29 s; the slide is detected from the audio,
+and new words are joined near the end of the pass by a 2–3-word anchor at most
+10 words back (further back after a stall, if the last 3 shown words occur
+exactly once), so the preview keeps growing. `--preview-mode calm` (env
+`SCRIBE_DICTATE_PREVIEW_MODE`) restores the
+older rule: grow only by words two passes agree on, never change shown words.
+Replay on the 7-clip corpus (preview typing time charged, `us+intl` guards; load
+2.7–7): first word 2.0–4.3 s (median 2.2; calm: 3.2–9.9 s), median 95 % of the
+final's words visible at release (calm: 16 %). The cost is a larger release
+rewrite, estimated at a median of 6.8 s of typing (calm: 3.8 s). Numbers move with
+CPU load. See `docs/research/2026-12-09-dictate-preview-freeze.md`.
+On release, the clip goes through `scribe serve`'s own transcribe
 path (`base`, beam 5, VAD), so the final text matches `serve` exactly, and the
 preview is rewritten into it (minimal backspace-and-type diff). No text is ever
 logged — counts and a 12-char digest only.
@@ -383,10 +406,20 @@ python -m scribe dictate --dry-run                             # log ops as coun
 python -m scribe dictate --dry-run --save-clips recordings/dictate-test   # private audio
 ```
 
+On laptops where Pause is a firmware pulse that cannot be held (Dell XPS: Fn+B),
+use `--key F8` with Fn-lock on.
+
 Slice 1 measured on 4 real clips (3–22 s): preview pass 0.37–0.58 s warm (first
 ~1.8 s; now warmed at load), final latency 1.0–2.9 s, final text hash-identical
 to `scribe serve` 4/4. The keyboard grab (Right Ctrl) and the systemd unit come
 in later slices.
+
+Offline replay (developer tool): `python -m scribe.dictate_replay <clip.wav>`
+feeds a saved clip through the real preview/final logic in simulated real time
+and prints counts only (words shown over time, freezes, pass and final times;
+`--reference-model large-v3` adds final WER). Use it on `--save-clips` output to
+tune the preview without dictating. Findings:
+`docs/research/2026-12-09-dictate-preview-freeze.md`.
 
 ## Roadmap → "our own bot"
 

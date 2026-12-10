@@ -1,8 +1,10 @@
 """Push-to-talk dictation with a live preview (``scribe dictate``).
 
 Hold the trigger key and speak: every ``interval`` seconds the utterance so far
-is re-transcribed with a fast model (``tiny``, beam 1) and the *stable* part of
-the hypothesis -- words two consecutive passes agree on -- becomes the preview.
+is re-transcribed with a fast model (``tiny``, beam 1) and the preview is
+rewritten live to the latest pass minus its last word; only the last
+``REVISE_WINDOW`` shown words may change (``revise_preview``). ``--preview-mode
+calm`` keeps the older rule: show only words two consecutive passes agree on.
 Release: the full clip goes through the exact path ``scribe serve`` uses
 (``serve._transcribe_bytes``: ``base``, beam 5, VAD), and the preview is
 rewritten into that final text with a minimal backspace-and-type diff.
@@ -25,6 +27,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import io
+import operator
 import os
 import re
 import select
@@ -35,6 +38,7 @@ import sys
 import threading
 import time
 import wave
+import zlib
 from array import array
 from collections.abc import Mapping
 from pathlib import Path
@@ -45,6 +49,30 @@ DEFAULT_FINAL_MODEL = "base"     # same as `scribe serve`, so the final text mat
 DEFAULT_KEY = "PAUSE"            # non-modifier: safe to type while held (no grab yet)
 DEFAULT_LANGUAGE = "en"          # matches voxtype's `language = "en"`; "auto" = detect
 DEFAULT_INTERVAL = 0.8           # seconds between preview passes
+DEFAULT_PREVIEW_MODE = "revise"  # live rewrite (spec amendment 2026-12-09); "calm" = old
+PREVIEW_HOLDBACK = 1             # the latest pass's last word is too unstable to show
+# Only the last REVISE_WINDOW shown words may change while speaking; older ones
+# wait for the final rewrite. Measured on the clip corpus (tune-2): same first-word
+# time and visibility as unbounded revision, ~10x fewer preview backspaces.
+REVISE_WINDOW = 3
+# A confirmed no-anchor pass re-syncs the whole preview only if that erases at most
+# this many characters (the opening words): a longer re-sync types for seconds
+# while no preview pass can run (replay: ~5 s); the final fixes it instead.
+RESYNC_MAX_CHARS = 40
+# Once the 29 s preview window slides, a pass starts later in the utterance: its
+# join with the shown text sits near the end, before up to this many words spoken
+# since the last pass (an anchor farther back would skip or duplicate a run).
+PREVIEW_MAX_NEW_WORDS = 10
+MAX_PREVIEW_WPS = 4.5            # more words/s of audio = repetition loop: drop the pass
+MAX_COMPRESSION_RATIO = 2.4      # whisper's own loop threshold; loops can be slower
+# Preview decode: greedy at temperature 0; one re-decode at 0.5 only when the
+# compression ratio flags a repetition loop. Low log-probability does not trigger
+# it (log_prob_threshold=None): that fallback made passes slow (6-30 s) and its
+# sampling flipped words (tune-1). Measured (tune-2): 0-1 dropped passes per clip
+# vs 1-6 with temperature 0 alone; same pass cost.
+PREVIEW_TEMPERATURES = (0.0, 0.5)
+NO_SPEECH_THRESHOLD = 0.6        # faster-whisper defaults, reapplied by hand to the
+LOG_PROB_THRESHOLD = -1.0        # preview's segments (see _preview_engine)
 
 RATE = 16000
 BYTES_PER_SEC = RATE * 2         # s16 mono
@@ -128,6 +156,15 @@ def _resolve_key(cli: str | None) -> int:
     return KEY_CODES[name]
 
 
+def _resolve_preview_mode(cli: str | None) -> Callable[..., str]:
+    """``--preview-mode`` > ``SCRIBE_DICTATE_PREVIEW_MODE`` > revise."""
+    mode = _resolve_str(cli, "SCRIBE_DICTATE_PREVIEW_MODE", DEFAULT_PREVIEW_MODE).lower()
+    if mode not in PREVIEW_MODES:
+        raise DictateError(f"unknown preview mode {mode!r}; known: "
+                           f"{', '.join(sorted(PREVIEW_MODES))}")
+    return PREVIEW_MODES[mode]
+
+
 def _resolve_language(cli: str | None) -> str | None:
     lang = _resolve_str(cli, "SCRIBE_DICTATE_LANGUAGE", DEFAULT_LANGUAGE)
     return None if lang.lower() == "auto" else lang
@@ -173,7 +210,7 @@ def stable_words(prev: str, cur: str) -> list[str]:
     return out
 
 
-def next_preview(shown: str, prev_hyp: str, hyp: str) -> str:
+def next_preview(shown: str, prev_hyp: str, hyp: str, slid: bool = False) -> str:
     """Calm mode: grow the preview only by words stable across two passes.
 
     The preview never shrinks or changes already-shown words while speaking;
@@ -187,6 +224,155 @@ def next_preview(shown: str, prev_hyp: str, hyp: str) -> str:
     return shown
 
 
+def _find_anchor(words: list[str], anchor: list[str], expected: int,
+                 at_end: bool, offset: int = 0,
+                 lo: int | None = None, hi: int | None = None) -> int | None:
+    """Index in ``words`` just after (``at_end``) or at the start of ``anchor``
+    (normalized), minus ``offset``, nearest ``expected``. A one-word anchor must
+    be unique, and a hit outside ``[lo, hi]`` (default ``expected`` ±
+    ``REVISE_WINDOW``) is not an anchor: it joins the wrong place and duplicates
+    or drops a whole run."""
+    lo = expected - REVISE_WINDOW if lo is None else lo
+    hi = expected + REVISE_WINDOW if hi is None else hi
+    m = len(anchor)
+    hits = [(i + m if at_end else i) - offset for i in range(len(words) - m + 1)
+            if words[i:i + m] == anchor]
+    if not hits or (m == 1 and len(hits) > 1):
+        return None
+    best = min(hits, key=lambda k: abs(k - expected))
+    if best < max(0, lo) or best > hi:
+        return None
+    return best
+
+
+def _align_tail(frozen: list[str], window: list[str], target: list[str],
+                slid: bool = False) -> int | None:
+    """Where in ``target`` the text after the frozen head starts, by content.
+
+    A pass can insert, drop, merge or reword words before the head, and past
+    ``PREVIEW_WINDOW_S`` it starts later in the utterance, so word indexes do not
+    line up. Tried in order: the head matching position for position; the frozen
+    head's last words; runs of the shown window's words (3, then 2, then a unique
+    single word). ``None``: no anchor -- keep what is shown this tick.
+
+    ``slid`` (from the audio: the preview window no longer starts at the start of
+    the utterance) moves the expected join from ``head`` to the end of the pass.
+    """
+    nf = [_norm(w) for w in frozen]
+    nw = [_norm(w) for w in window]
+    nt = [_norm(w) for w in target]
+    head = len(nf)
+    if not slid and nt[:head] == nf:
+        return head
+    if slid:
+        # the pass starts somewhere inside the utterance: the join sits near its
+        # end, before up to PREVIEW_MAX_NEW_WORDS new words; multi-word anchors only
+        expected = len(nt) - len(nw)
+        lo, hi = expected - PREVIEW_MAX_NEW_WORDS, expected + REVISE_WINDOW
+        sizes: tuple[int, ...] = (3, 2)
+    else:
+        # the pass covers the whole utterance: the join sits near ``head``
+        expected, lo, hi = head, head - REVISE_WINDOW, head + REVISE_WINDOW
+        sizes = (3, 2, 1)
+    for m in sizes:
+        if m <= head:
+            k = _find_anchor(nt, nf[-m:], expected, at_end=True, lo=lo, hi=hi)
+            if k is not None:
+                return k
+        # window anchors: any run of m window words (a merged or reworded first
+        # window word must not hide the rest); single words only at the start
+        for off in range(0, max(0, len(nw) - m) + 1 if m > 1 else min(1, len(nw))):
+            k = _find_anchor(nt, nw[off:off + m], expected, at_end=False, offset=off,
+                             lo=lo, hi=hi)
+            if k is not None:
+                return k
+    if slid and head >= 3:
+        # more than PREVIEW_MAX_NEW_WORDS new words since the last pass (a stall, a
+        # slow pass): with the bound alone the preview would freeze for the rest of
+        # the utterance. Retry the frozen head's last 3 words with no lower bound,
+        # but only if they are unambiguous: once in the pass, once in the head.
+        anchor = nf[-3:]
+        in_head = sum(1 for i in range(head - 2) if nf[i:i + 3] == anchor)
+        hits = [i + 3 for i in range(len(nt) - 2) if nt[i:i + 3] == anchor]
+        if in_head == 1 and len(hits) == 1 and hits[0] <= hi:
+            return hits[0]
+    return None
+
+
+def revise_preview(shown: str, prev_hyp: str, hyp: str, slid: bool = False) -> str:
+    """Live rewrite: show the latest pass minus its last word (holdback).
+
+    Shown words may change, but only the last ``REVISE_WINDOW`` of them; older
+    shown words stay put until the final rewrite (bounds churn and the size of
+    any one rewrite). The new words are joined to the frozen head by content
+    (``_align_tail``), never by word index. An empty pass, a pass that would
+    shrink the shown text, or one with no anchor changes nothing this tick --
+    unless ``prev_hyp`` did not anchor either: then the shown head is wrong and the
+    whole preview re-syncs to the latest pass. ``slid``: the preview window has
+    slid past the utterance start (see ``_align_tail``).
+    """
+    target = hyp.split()
+    target = target[: max(0, len(target) - PREVIEW_HOLDBACK)]
+    shown_words = shown.split()
+    if not target:
+        return shown
+    head = max(0, len(shown_words) - REVISE_WINDOW)
+    frozen, window = shown_words[:head], shown_words[head:]
+    k = _align_tail(frozen, window, target, slid)
+    if k is None:
+        # no anchor: one pass may be a fluke, so keep what is shown -- but when the
+        # previous pass did not anchor either, the shown head itself is wrong (tiny
+        # re-worded the opening): re-sync the whole preview to the latest pass
+        prev = prev_hyp.split()
+        prev = prev[: max(0, len(prev) - PREVIEW_HOLDBACK)]
+        resync = " ".join(target)
+        if prev and _align_tail(frozen, window, prev, slid) is None \
+                and len(target) >= len(shown_words) \
+                and len(shown) - common_prefix_len(shown, resync) <= RESYNC_MAX_CHARS:
+            return resync
+        return shown
+    out = frozen + target[k:]
+    if len(out) < len(shown_words):
+        return shown
+    return " ".join(out)
+
+
+PREVIEW_MODES: dict[str, Callable[..., str]] = {
+    "revise": revise_preview,
+    "calm": next_preview,
+}
+
+
+def compression_ratio(text: str) -> float:
+    """zlib compression ratio of ``text`` (whisper's repetition signal; 0 if empty)."""
+    raw = text.encode()
+    return len(raw) / len(zlib.compress(raw)) if raw else 0.0
+
+
+def preview_typing_form(target: str, fold: Callable[[str], str],
+                        typable: frozenset[str] | None) -> tuple[str, int]:
+    """What a preview actually types: folded, with the words the keymap cannot
+    type hidden (one such word must not freeze the rest of the preview; the final
+    still decides). Returns (text, words hidden). Shared with the replay's scoring."""
+    folded = fold(target)
+    if typable is None:
+        return folded, 0
+    all_words = folded.split()
+    kept = [w for w in all_words if set(w) <= typable]
+    if len(kept) == len(all_words):
+        return folded, 0
+    return " ".join(kept), len(all_words) - len(kept)
+
+
+def is_runaway(text: str, seconds: float) -> bool:
+    """A repetition loop (seen with ``tiny`` at temperature 0), not speech: more
+    than ``MAX_PREVIEW_WPS`` words per second of audio, or text that compresses
+    better than ``MAX_COMPRESSION_RATIO`` (a loop at ~4 words/s had ratio 5.75;
+    normal passes stayed <= 1.62 on the clip corpus)."""
+    return (len(text.split()) > MAX_PREVIEW_WPS * seconds
+            or compression_ratio(text) > MAX_COMPRESSION_RATIO)
+
+
 def pcm_rms(pcm: bytes) -> float:
     """Full-scale RMS (0..1) of s16 little-endian mono PCM."""
     samples = array("h")
@@ -195,7 +381,8 @@ def pcm_rms(pcm: bytes) -> float:
         samples.byteswap()
     if not samples:
         return 0.0
-    return (sum(s * s for s in samples) / len(samples)) ** 0.5 / 32768.0
+    # map(mul) runs the squares in C: ~2x faster on the per-tick 2 s gate window
+    return (sum(map(operator.mul, samples, samples)) / len(samples)) ** 0.5 / 32768.0
 
 
 def wav_bytes(pcm: bytes) -> bytes:
@@ -217,6 +404,8 @@ def text_digest(text: str) -> str:
 # --- session: preview loop + final rewrite ------------------------------------
 
 Sink = Callable[[int, str], bool]   # (backspaces, text) -> delivered? (returns when typed)
+
+
 # Gate: block until output is safe; arg = "cancelled?" predicate; False = cancelled
 Gate = Callable[[Callable[[], bool]], bool]
 
@@ -253,10 +442,13 @@ class Session:
                  typable: frozenset[str] | None = None,
                  held: Callable[[], bool] = lambda: False,
                  fold: Callable[[str], str] = lambda text: text,
-                 caps: Callable[[], bool] = lambda: False) -> None:
+                 caps: Callable[[], bool] = lambda: False,
+                 policy: Callable[..., str] | None = None) -> None:
         self._preview, self._final, self._sink = preview, final, sink
         self._gate, self._typable, self._held = gate, typable, held
         self._fold, self._caps = fold, caps
+        # (shown, previous pass, latest pass) -> target text to show
+        self._policy = policy if policy is not None else revise_preview
         self._sending = False          # a chunk is being typed right now
         self._mod_during = False       # a modifier went down while it was
         self._t_release: float | None = None
@@ -309,7 +501,13 @@ class Session:
             return 0, ""
         # typing form of the target: ``shown`` holds folded text, so the diff
         # compares like with like for previews and the final alike
-        back, text = rewrite_ops(self.shown, self._fold(target))
+        if preview:
+            folded, hidden = preview_typing_form(target, self._fold, self._typable)
+            if hidden:
+                self._log(f"preview: {hidden} untypable word(s) hidden")
+        else:
+            folded = self._fold(target)
+        back, text = rewrite_ops(self.shown, folded)
         if self._typable is not None and not set(text) <= self._typable:
             n = sum(1 for c in set(text) if c not in self._typable)
             if preview:   # skip this preview; the final may still be typable
@@ -373,7 +571,7 @@ class Session:
 
     def start(self) -> None:
         self._stop.clear()
-        self.stats = {"previews": 0, "skipped": 0, "max_pass": 0.0}
+        self.stats = {"previews": 0, "skipped": 0, "max_pass": 0.0, "dropped": 0}
         self._ticker = threading.Thread(target=self._run, name="dictate-preview", daemon=True)
         self._ticker.start()
 
@@ -394,11 +592,22 @@ class Session:
             self.stats["skipped"] += 1
             return
         t0 = self._clock()
-        hyp = self._preview(self._snapshot(PREVIEW_WINDOW_S))
+        # one snapshot: the window is cut from it and the slide is judged on it --
+        # the capture thread keeps feeding audio while the engine runs, so a second
+        # snapshot taken after the pass would always look "slid"
+        buffered = self._snapshot()
+        window = buffered[-int(PREVIEW_WINDOW_S * BYTES_PER_SEC):]
+        slid = len(buffered) > len(window)
+        hyp = self._preview(window)
         took = self._clock() - t0
         if self._stop.is_set():  # released mid-pass: the final pass owns the text now
             return
-        target = next_preview(self.shown, self._prev_hyp, hyp)
+        if is_runaway(hyp, len(window) / BYTES_PER_SEC):
+            self.stats["dropped"] = self.stats.get("dropped", 0) + 1
+            self._log(f"preview dropped: runaway ({len(hyp.split())} words in "
+                      f"{len(window) / BYTES_PER_SEC:.1f}s)")
+            return
+        target = self._policy(self.shown, self._prev_hyp, hyp, slid=slid)
         self._prev_hyp = hyp
         back, text = self._apply(target, preview=True)
         self.stats["previews"] += 1
@@ -423,6 +632,7 @@ class Session:
         return final
 
 
+
 # --- engine seams (lazy heavy imports) ----------------------------------------
 
 def _preview_engine(model_name: str, language: str | None) -> Engine:
@@ -436,15 +646,23 @@ def _preview_engine(model_name: str, language: str | None) -> Engine:
 
     def run(pcm: bytes) -> str:
         audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
+        # see PREVIEW_TEMPERATURES; loops that survive are dropped by the
+        # runaway guard in Session.tick
         segments, _info = model.transcribe(
             audio, beam_size=PREVIEW_BEAM, vad_filter=True, language=language,
-            condition_on_previous_text=False,
+            condition_on_previous_text=False, temperature=list(PREVIEW_TEMPERATURES),
+            log_prob_threshold=None, no_speech_threshold=None,
         )
-        return " ".join(s.text.strip() for s in segments).strip()
+        # log_prob_threshold=None would also change faster-whisper's no-speech skip
+        # (it skips any segment above the no-speech threshold); reapply its own
+        # rule here instead: skip only when the decode is also unconfident
+        return " ".join(sg.text.strip() for sg in segments
+                        if not (sg.no_speech_prob > NO_SPEECH_THRESHOLD
+                                and sg.avg_logprob <= LOG_PROB_THRESHOLD)).strip()
 
     # warm-up: the first pass after load was ~1.8 s vs ~0.45 s warm (slice 1)
     model.transcribe(np.zeros(RATE, dtype=np.float32), beam_size=PREVIEW_BEAM,
-                     vad_filter=False, language=language or "en")
+                     vad_filter=False, language=language or "en", temperature=0.0)
     return run
 
 
@@ -851,13 +1069,14 @@ def _log(msg: str) -> None:
 def dictate(dry_run: bool = False, preview_model: str | None = None,
             final_model: str | None = None, key: str | None = None,
             language: str | None = None, interval: float | None = None,
-            save_clips: Path | None = None) -> None:
+            save_clips: Path | None = None, preview_mode: str | None = None) -> None:
     """Run until Ctrl-C: type previews + final via dotool (``dry_run``: log ops only)."""
     code = _resolve_key(key)
     if code in MODIFIER_CODES and not dry_run:
         raise DictateError("a modifier trigger needs the keyboard grab (slice 3); "
                            "use a non-modifier key such as PAUSE, or --dry-run")
     lang = _resolve_language(language)
+    policy = _resolve_preview_mode(preview_mode)
     tick = _resolve_interval(interval)
     pname = _resolve_str(preview_model, "SCRIBE_DICTATE_PREVIEW_MODEL", DEFAULT_PREVIEW_MODEL)
     fname = _resolve_str(final_model, "SCRIBE_DICTATE_FINAL_MODEL", DEFAULT_FINAL_MODEL)
@@ -914,7 +1133,7 @@ def dictate(dry_run: bool = False, preview_model: str | None = None,
         if state["session"] is not None or not busy.acquire(blocking=False):
             return
         session = Session(preview, final, sink, tick, log=_log, gate=gate, typable=typable,
-                          held=held, fold=fold, caps=caps)
+                          held=held, fold=fold, caps=caps, policy=policy)
         recorder = Recorder(session.feed)
         session.start()
         recorder.start()
@@ -945,6 +1164,7 @@ def dictate(dry_run: bool = False, preview_model: str | None = None,
                 _log(f"final audio={s['audio']:.1f}s latency={s['latency']:.2f}s "
                      f"wait={s['wait']:.2f}s words={s['words']} back={s['back']} "
                      f"typed={s['typed']} previews={s['previews']} skipped={s['skipped']} "
+                     f"dropped={s.get('dropped', 0)} "
                      f"max_pass={s['max_pass']:.2f}s tainted={int(s['tainted'])} "
                      f"digest={s['digest']}")
                 if save_clips is not None and pcm:
