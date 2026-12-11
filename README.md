@@ -18,7 +18,7 @@ Built for a CPU-only Linux laptop (PipeWire), but the design is portable.
 | Reconcile (optional) | `scribe reconcile` | ✅ works (LLM label merge; Claude Code CLI) |
 | Summarize | `scribe summarize` | ✅ works (Claude Code CLI; provider-agnostic) |
 | Serve (side door) | `scribe serve` | ✅ works (local OpenAI-compatible speech-to-text HTTP server for dictation clients) |
-| Dictate (side door) | `scribe dictate` | 🚧 slice 2: types via dotool on hold-Pause (no grab); manual check pending |
+| Dictate (side door) | `scribe dictate` | ⏸ parked 2026-12-11: live-rewrite preview committed (`--key F8`); next = owner's live check, then slice 3 (grab Right Ctrl). Resume: `~/.claude/research/relay/park/w2H-p6.md` |
 
 ## Setup (mise)
 
